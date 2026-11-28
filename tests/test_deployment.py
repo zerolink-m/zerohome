@@ -9,6 +9,8 @@ import urllib.error
 
 import pytest
 
+from app.version import APP_VERSION
+
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("package_visibility", ROOT / "deploy/check-package-visibility.py")
 visibility = importlib.util.module_from_spec(spec)
@@ -67,7 +69,7 @@ def test_container_does_not_export_runtime_version_environment():
     ], env={**os.environ, "VERSION": "v0.0.0-stale",
             "PYTHONPATH": str(ROOT)}, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "5.1.0"
+    assert result.stdout.strip() == APP_VERSION
 
 
 FAKE_DOCKER = r'''
