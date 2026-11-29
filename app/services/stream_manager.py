@@ -9,6 +9,7 @@ from pathlib import Path
 
 from app.core.config import settings
 from app.models.cams import Cam
+from app.services import ufanet_live
 from app.services.fmp4 import Fmp4Splitter
 from app.services.ingest import ownership
 from app.services.rtsp_url import build_rtsp_url as _build_rtsp_url
@@ -43,10 +44,11 @@ class _StreamSession:
         self.init_done: bool = False
         self.last_stderr_line: str = ""
         self.bootstrapped: bool = False
-        # --- hub source (on-demand transcoder fed from the ingest hub) ---
-        self.source: str = "direct"  # "direct" (own RTSP ffmpeg) | "hub" (transcoder)
+        self.ended = False
+        self.source: str = "direct"  # RTSP, ingest hub, or Ufanet relay
         self.idle_timeout: float = float(settings.STREAM_IDLE_TIMEOUT_SECONDS)
         self.sub = None  # hub Subscription feeding the transcoder's stdin
+        self.relay: ufanet_live.Relay | None = None
         self.feeder_task: asyncio.Task | None = None
         self.end_reason: str | None = None
         self.pid: int | None = None
@@ -114,7 +116,7 @@ async def _stderr_loop(session: _StreamSession) -> None:
 
 async def _reader_loop(cam_id: int, session: _StreamSession) -> None:
     proc = session.process
-    stall = settings.INGEST_TRANSCODE_STALL_SECONDS if session.source == "hub" else None
+    stall = {"hub": settings.INGEST_TRANSCODE_STALL_SECONDS, "ufanet": 30}.get(session.source)
     try:
         while True:
             try:
@@ -127,6 +129,7 @@ async def _reader_loop(cam_id: int, session: _StreamSession) -> None:
                 break
             session.broadcast(chunk)
     finally:
+        session.ended = True
         session.init_ready.set()
         session.close_all()
         async with _guard:
@@ -142,6 +145,19 @@ async def _kill_session(session: _StreamSession) -> None:
     before. Hub sessions: the transcoder is ours by registry+start time+env tag, so it
     goes through ownership.kill_tree_safely (SIGTERM, wait, SIGKILL of its group)."""
     proc = session.process
+    if session.relay is not None:
+        try:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=_TERM_TIMEOUT_SECONDS)
+                except asyncio.TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+        finally:
+            await session.relay.close()
+        return
     if session.source != "hub":
         with contextlib.suppress(ProcessLookupError):
             if proc.returncode is None:
@@ -221,13 +237,13 @@ async def startup() -> None:
     _ensure_registry()
 
 
-async def _spawn(cam: Cam) -> _StreamSession:
+async def _spawn(cam: Cam, *, relay: ufanet_live.Relay | None = None) -> _StreamSession:
     args = [
         settings.FFMPEG_BINARY,
-        "-rtsp_transport", "tcp",
-        "-analyzeduration", "10000000",
-        "-probesize", "10000000",
-        "-i", _build_rtsp_url(cam),
+        *(ufanet_live.input_options(relay.url) if relay is not None else [
+            "-rtsp_transport", "tcp", "-analyzeduration", "10000000", "-probesize", "10000000",
+            "-i", _build_rtsp_url(cam),
+        ]),
         "-c:v", "libx264",
         "-profile:v", "main",
         "-level", "4.0",
@@ -235,7 +251,7 @@ async def _spawn(cam: Cam) -> _StreamSession:
         "-tune", "zerolatency",
         "-pix_fmt", "yuv420p",
         "-g", "30",
-        "-keyint_min", "30",
+        *(["-force_key_frames", "expr:gte(t,n_forced*1)"] if relay is not None else ["-keyint_min", "30"]),
         "-c:a", "aac",
         "-ar", "48000",
         "-ac", "1",
@@ -249,29 +265,43 @@ async def _spawn(cam: Cam) -> _StreamSession:
         process = await asyncio.create_subprocess_exec(
             *args,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE if relay is None else asyncio.subprocess.DEVNULL,
         )
     except FileNotFoundError as exc:
         raise StreamStartError(f"ffmpeg не найден: {exc}") from exc
 
     session = _StreamSession(process)
     session.cam_id = cam.id
+    session.relay = relay
+    if relay is not None:
+        session.source = "ufanet"
     reader_task = asyncio.create_task(_reader_loop(cam.id, session))
     session.reader_task = reader_task
-    session.stderr_task = asyncio.create_task(_stderr_loop(session))
+    if relay is None:
+        session.stderr_task = asyncio.create_task(_stderr_loop(session))
 
     try:
         await asyncio.wait_for(
             session.init_ready.wait(),
-            timeout=_FIRST_CHUNK_TIMEOUT_SECONDS,
+            timeout=_FIRST_CHUNK_TIMEOUT_SECONDS if relay is None else 30,
         )
-    except asyncio.TimeoutError as exc:
+    except BaseException as exc:
+        if relay is not None:
+            await _kill_session(session)
+            if isinstance(exc, asyncio.TimeoutError):
+                raise StreamStartError("Таймаут запуска потока Уфанет") from None
+            raise
+        if not isinstance(exc, asyncio.TimeoutError):
+            raise
         with contextlib.suppress(ProcessLookupError):
             process.kill()
         detail = f": {session.last_stderr_line}" if session.last_stderr_line else ""
         raise StreamStartError(f"Таймаут подключения к камере (RTSP){detail}") from exc
 
-    if session.init_segment is None:
+    if session.init_segment is None or (relay is not None and session.ended):
+        if relay is not None:
+            await _kill_session(session)
+            raise StreamStartError("Не удалось запустить поток Уфанет")
         with contextlib.suppress(ProcessLookupError):
             process.kill()
         detail = f": {session.last_stderr_line}" if session.last_stderr_line else ""
@@ -431,11 +461,12 @@ async def has_active_session(cam_id: int) -> bool:
         return (
             session is not None
             and session.reader_task is not None
+            and not session.ended
             and not session.reader_task.done()
         )
 
 
-async def get_or_attach(cam: Cam) -> tuple[asyncio.Queue, _StreamSession]:
+async def get_or_attach(cam: Cam, *, cloud_db=None) -> tuple[asyncio.Queue, _StreamSession]:
     started = time.monotonic()
     async with _cam_lock(cam.id):
         async with _guard:
@@ -443,6 +474,7 @@ async def get_or_attach(cam: Cam) -> tuple[asyncio.Queue, _StreamSession]:
             if (
                 session is not None
                 and session.reader_task is not None
+                and not session.ended
                 and not session.reader_task.done()
             ):
                 if session.idle_task is not None:
@@ -454,17 +486,27 @@ async def get_or_attach(cam: Cam) -> tuple[asyncio.Queue, _StreamSession]:
                 return (queue, session)
 
         session = None
-        hub = await _hub_ready(cam)
-        if hub is not None:
+        if cloud_db is not None:
+            relay = await ufanet_live.Relay.open(cloud_db, cam)
             try:
-                session = await _spawn_hub(cam, hub)
-            except _HubUnavailable as exc:
-                logger.warning("stream: cam %s hub source failed (%s), cannot start from ingest", cam.id, exc)
-        if session is None:
-            if settings.CLUSTER_ENABLED:
-                raise StreamStartError("Поток камеры от узла ingest недоступен")
-            session = await _spawn(cam)
+                session = await _spawn(cam, relay=relay)
+            except BaseException:
+                await relay.close()
+                raise
+        else:
+            hub = await _hub_ready(cam)
+            if hub is not None:
+                try:
+                    session = await _spawn_hub(cam, hub)
+                except _HubUnavailable as exc:
+                    logger.warning("stream: cam %s hub source failed (%s), cannot start from ingest", cam.id, exc)
+            if session is None:
+                if settings.CLUSTER_ENABLED:
+                    raise StreamStartError("Поток камеры от узла ingest недоступен")
+                session = await _spawn(cam)
         async with _guard:
+            if session.ended:
+                raise StreamStartError("Поток завершился во время запуска")
             _sessions[cam.id] = session
             queue = _attach(session)
         logger.info("stream: cam %s open source=%s first_byte_ms=%d",

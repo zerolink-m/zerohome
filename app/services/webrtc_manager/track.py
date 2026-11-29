@@ -13,6 +13,7 @@ from aiortc.mediastreams import MediaStreamError, VIDEO_CLOCK_RATE, VIDEO_TIME_B
 from av import VideoFrame
 
 from app.core.config import settings
+from app.services import ufanet_live
 from app.services.rtsp_url import mask_credentials
 from app.services.webrtc_manager import process as procs
 from app.services.webrtc_manager.audio import AudioPipe, MediaClock
@@ -79,9 +80,10 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
 
     def __init__(self, rtsp_url: str, cam_id: int | None = None,
                  on_end: Callable[["RTSPVideoStreamTrack"], None] | None = None,
-                 audio: bool = False):
+                 audio: bool = False, *, relay: ufanet_live.Relay | None = None):
         super().__init__()
         self.rtsp_url = rtsp_url
+        self.relay = relay
         self.cam_id = cam_id if cam_id is not None else 0
         self.on_end = on_end
         self.want_audio = audio  # the session has an audio track: decode the hub's audio too
@@ -125,7 +127,7 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
             self._t_start = time.monotonic()
             self._starting = True
             try:
-                hub = await _hub_ready(self.cam_id) if self.cam_id else None
+                hub = await _hub_ready(self.cam_id) if self.cam_id and self.relay is None else None
                 if hub is not None:
                     try:
                         await self._start_hub(hub)
@@ -138,7 +140,7 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
                             logger.warning("webrtc: cam %s hub source failed (%s), falling back to direct RTSP",
                                            self.cam_id, exc)
                 if not self._started:
-                    if settings.CLUSTER_ENABLED:
+                    if settings.CLUSTER_ENABLED and self.relay is None:
                         raise WebRTCStreamError("Поток камеры от узла ingest недоступен")
                     await self._start_direct()
             finally:
@@ -210,8 +212,8 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
         return [
             settings.FFMPEG_BINARY,
             "-hide_banner", "-nostdin", "-loglevel", "warning",
-            "-rtsp_transport", "tcp",
-            "-i", self.rtsp_url,
+            *([*ufanet_live.input_options(self.relay.url), "-map", "0:v:0", "-an"] if self.relay is not None
+              else ["-rtsp_transport", "tcp", "-i", self.rtsp_url]),
             "-f", "rawvideo", "-pix_fmt", "yuv420p",
             "-r", str(int(self._fps)),
             "pipe:1",
@@ -275,11 +277,11 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
         probe_args = [
             settings.FFPROBE_BINARY,
             "-v", "error",
-            "-rtsp_transport", "tcp",
             "-select_streams", "v:0",
             "-show_entries", "stream=width,height,avg_frame_rate",
             "-of", "csv=p=0",
-            self.rtsp_url,
+            *(ufanet_live.input_options(self.relay.url, probe=True) if self.relay is not None
+              else ["-rtsp_transport", "tcp", self.rtsp_url]),
         ]
         try:
             probe_proc = await asyncio.create_subprocess_exec(
@@ -300,17 +302,19 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
                     probe_proc.kill()
 
         if probe_proc.returncode != 0:
+            if self.relay is not None:
+                raise WebRTCStreamError("Не удалось прочитать поток Уфанет")
             err_msg = mask_credentials(stderr.decode(errors="replace").strip())[:200] if stderr else "unknown error"
             raise WebRTCStreamError(f"ffprobe не смог прочитать поток: {err_msg}")
 
-        # Parse ffprobe output: width,height,num/den
+        # HLS may list the same video under both program and stream sections.
         try:
-            parts = stdout.decode().strip().split(',')
+            parts = next(line for line in stdout.decode().splitlines() if line.strip()).split(',')
             width, height = int(parts[0]), int(parts[1])
             fps_parts = parts[2].split('/')
             fps = float(fps_parts[0]) / float(fps_parts[1]) if len(fps_parts) == 2 else DEFAULT_FPS
-        except (ValueError, IndexError, ZeroDivisionError) as exc:
-            raise WebRTCStreamError(f"Не удалось распарсить ffprobe output: {exc}") from exc
+        except (ValueError, IndexError, ZeroDivisionError, StopIteration):
+            raise WebRTCStreamError("Не удалось прочитать параметры видеопотока") from None
         if width <= 0 or height <= 0:
             raise WebRTCStreamError(f"Некорректное разрешение потока: {width}x{height}")
         self._set_geometry(StreamInfo(width, height, fps))
@@ -320,7 +324,7 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
             owned = await procs.spawn(self._decoder_args("direct"), cam_id=self.cam_id, stdin=False)
         except FileNotFoundError as exc:
             raise WebRTCStreamError(f"ffmpeg не найден: {mask_credentials(str(exc))}") from exc
-        self.source = "direct"
+        self.source = "ufanet" if self.relay is not None else "direct"
         self._begin(owned)
 
     def _begin(self, owned: procs.OwnedProcess) -> None:
@@ -348,6 +352,8 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
                 line = await stderr.readline()
                 if not line:
                     return
+                if self.relay is not None:
+                    continue
                 text = mask_credentials(line.decode(errors="replace").strip())
                 if text:
                     self._last_stderr_line = text[:500]
@@ -522,6 +528,8 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
         if self.audio is not None:
             self.audio.stop()
         self._terminate_soon()
+        if self.relay is not None:
+            self.relay.stop()
 
     def _terminate_soon(self) -> None:
         if self.audio is not None:
@@ -540,6 +548,8 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
     async def aclose(self, timeout: float = 5.0) -> None:
         """stop() and wait (bounded) until the decoder process is gone."""
         self.stop()
+        if self.relay is not None:
+            await self.relay.close()
         if self.audio is not None:
             await self.audio.aclose(timeout)
         task = self._term_task

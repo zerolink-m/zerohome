@@ -10,6 +10,9 @@ from app.models.cams import Cam
 from app.models.connection import Connection, ConnectionResource
 
 
+_UFANET_PROTOCOL = "ufanet-smart-home"
+
+
 async def materialize_ufanet_cameras(db: AsyncSession, connection_id: int) -> list[Cam]:
     """Create missing camera rows while preserving IDs and local settings.
 
@@ -19,7 +22,7 @@ async def materialize_ufanet_cameras(db: AsyncSession, connection_id: int) -> li
     connection = (await db.execute(
         select(Connection).where(Connection.id == connection_id).with_for_update()
     )).scalar_one_or_none()
-    if connection is None or connection.provider != "ufanet-smart-home" or not connection.enabled:
+    if connection is None or connection.provider != _UFANET_PROTOCOL or not connection.enabled:
         return []
 
     await db.flush()
@@ -42,10 +45,12 @@ async def materialize_ufanet_cameras(db: AsyncSession, connection_id: int) -> li
         if camera is None:
             camera = Cam(
                 ownuser=connection.uid, name=resource.name, enabled=1,
-                connection_resource_id=resource.id, port=0, path="",
+                connection_resource_id=resource.id, proto=_UFANET_PROTOCOL, port=0, path="",
                 username="", password="", added_at=now, updated_at=now,
             )
             db.add(camera)
+        elif camera.proto is None:
+            camera.proto = _UFANET_PROTOCOL
         cameras.append(camera)
     await db.flush()
     return cameras

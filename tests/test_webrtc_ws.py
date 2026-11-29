@@ -13,7 +13,7 @@ from app.models.sharing import Sharing
 from app.routers.cams import webrtc as webrtc_mod
 
 
-async def ws_connect(app, cam_id, token):
+async def ws_connect(app, cam_id, token, *, timeout=5):
     """Minimal ASGI websocket driver. Returns (accepted, close_code, sent_messages)."""
     qs = f"token={token}".encode()
     scope = {
@@ -42,7 +42,7 @@ async def ws_connect(app, cam_id, token):
             out["sent"].append(msg.get("text"))
             done.set()  # got the offer -> client hangs up
 
-    await asyncio.wait_for(app(scope, receive, send), 5)
+    await asyncio.wait_for(app(scope, receive, send), timeout)
     return out["accepted"], out["close"], out["sent"]
 
 

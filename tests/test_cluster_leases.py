@@ -145,11 +145,12 @@ def test_migration_chain():
         ("48300_connection_revision", "48200_camera_resource"),
         ("48400_local_connections", "48300_connection_revision"),
         ("48500_motion_cooldown", "48400_local_connections"),
+        ("48600_ufanet_camera_protocol", "48500_motion_cooldown"),
     ):
         current = script.get_revision(revision)
         assert current.down_revision == previous
         assert len(current.revision) <= 32
-    assert script.get_heads() == ["48500_motion_cooldown"]
+    assert script.get_heads() == ["48600_ufanet_camera_protocol"]
 
 
 def _settings(**kw):

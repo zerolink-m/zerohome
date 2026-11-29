@@ -163,7 +163,7 @@ async def test_new_service_errors_are_documented_with_their_http_status(client):
     names = {getattr(codes, name): name for name in (
         'INVITATION_ALREADY_EXISTS', 'INVITATION_OWNER_FORBIDDEN', 'CONNECTION_DISABLED',
         'IMPORTED_CAMERA_READ_ONLY', 'IMPORTED_CAMERA_DELETE_VIA_CONNECTION',
-        'ONVIF_CAMERA_AUTH_REJECTED', 'ONVIF_CAMERA_TIMEOUT', 'CLOUD_CAMERA_REQUIRES_HLS',
+        'ONVIF_CAMERA_AUTH_REJECTED', 'ONVIF_CAMERA_TIMEOUT', 'BAD_GATEWAY',
     )}
     cases = [
         ('/v1/invitations', 'post', 400, {codes.INVITATION_ALREADY_EXISTS, codes.INVITATION_OWNER_FORBIDDEN}),
@@ -175,7 +175,7 @@ async def test_new_service_errors_are_documented_with_their_http_status(client):
         ('/v1/cams/bulk/{ids}', 'delete', 400, {codes.IMPORTED_CAMERA_DELETE_VIA_CONNECTION}),
         ('/v1/cams/{id}/ptz', 'get', 409, {codes.ONVIF_CAMERA_AUTH_REJECTED, codes.ONVIF_CAMERA_TIMEOUT}),
         ('/v1/cams/{id}/ptz', 'post', 409, {codes.ONVIF_CAMERA_AUTH_REJECTED, codes.ONVIF_CAMERA_TIMEOUT}),
-        ('/v1/cams/{id}/stream', 'get', 400, {codes.CLOUD_CAMERA_REQUIRES_HLS}),
+        ('/v1/cams/{id}/stream', 'get', 502, {codes.BAD_GATEWAY}),
     ]
     for path, method, status, expected in cases:
         responses = document[path][method]['responses']

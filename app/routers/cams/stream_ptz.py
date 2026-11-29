@@ -7,7 +7,7 @@ from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.codes import (
-    BAD_REQUEST, CLOUD_CAMERA_REQUIRES_HLS, FORBIDDEN_RESOURCE, OBJECT_NOT_FOUND,
+    BAD_GATEWAY, BAD_REQUEST, FORBIDDEN_RESOURCE, OBJECT_NOT_FOUND,
     PTZ_NOT_CONFIGURED, SERVER_ERROR,
 )
 from app.core.errors import AppError
@@ -21,7 +21,7 @@ from app.deps.request_body import SingleBody
 from app.models.cams import Cam
 from app.schemas.cams import CamOnvifPatch
 from app.schemas.ptz import PTZCommandIn, PTZPositionOut
-from app.services import onvif_client, snapshot, stream_manager, ufanet_media
+from app.services import onvif_client, snapshot, stream_manager, ufanet_live, ufanet_media
 
 from app.routers.cams._common import _get_cam_for_access, router, single_body_for_route
 
@@ -33,12 +33,23 @@ STREAM_ATTACH_COST = 3
 
 
 class _LiveStreamResponse(StreamingResponse):
+    def __init__(self, cam_id, session, queue):
+        super().__init__(stream_manager.iter_queue(queue), media_type="video/mp4")
+        self._cam_id, self._session, self._queue = cam_id, session, queue
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Also detach when response startup fails before its iterator runs.
+            await asyncio.shield(stream_manager.detach(self._cam_id, self._session, self._queue))
+
     async def stream_response(self, send) -> None:
         async def send_with_timeout(message) -> None:
             async with asyncio.timeout(30):
                 await send(message)
 
-        # Close the body iterator (and detach the viewer) even if a socket write stalls.
+        # Close the body iterator even if a socket write stalls.
         async with aclosing(self.body_iterator):
             await super().stream_response(send_with_timeout)
 
@@ -53,26 +64,25 @@ async def stream_cam(
 ):
     cam = await _get_cam_for_access(id, ctx, db)
 
-    if cam.connection_resource_id is not None:
-        raise AppError(CLOUD_CAMERA_REQUIRES_HLS, "Для облачной камеры доступен HLS")
-
+    cloud = cam.connection_resource_id is not None
     cost = STREAM_ATTACH_COST if await stream_manager.has_active_session(cam.id) else STREAM_OPEN_COST
     await STREAM_BUDGET.charge(request, cost)
 
     try:
-        queue, session = await stream_manager.get_or_attach(cam)
-    except stream_manager.StreamStartError as exc:
-        raise AppError(SERVER_ERROR, str(exc))
-
-    async def body():
-        try:
-            async for chunk in stream_manager.iter_queue(queue):
-                yield chunk
-        finally:
-            await stream_manager.detach(cam.id, session, queue)
+        if cloud:
+            await ufanet_media.check_camera(db, cam)
+            queue, session = await stream_manager.get_or_attach(cam, cloud_db=db)
+        else:
+            queue, session = await stream_manager.get_or_attach(cam)
+    except (ufanet_live.LiveInputError, ValueError, OSError, stream_manager.StreamStartError) as exc:
+        if cloud:
+            raise AppError(BAD_GATEWAY, "Прямой поток Уфанет недоступен") from None
+        if isinstance(exc, stream_manager.StreamStartError):
+            raise AppError(SERVER_ERROR, str(exc)) from exc
+        raise
 
     # Existing streams intentionally keep the access granted when they were opened.
-    return _LiveStreamResponse(body(), media_type="video/mp4")
+    return _LiveStreamResponse(cam.id, session, queue)
 
 
 @router.get("/{id}/ptz", dependencies=[Depends(rate_limit("cams_read", capacity=60, per_minute=60))])

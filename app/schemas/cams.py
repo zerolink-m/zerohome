@@ -7,6 +7,12 @@ from pydantic import Field
 from app.schemas.base import NonNullablePatch, StrictModel
 
 
+_PROTOCOL_DESCRIPTION = (
+    "Тип источника: rtsp для обычной камеры, ufanet-smart-home для камеры, импортированной "
+    "из Умного дома Уфанет. В старых записях возможны null и другие значения."
+)
+
+
 class CamCreate(StrictModel):
     name: str | None = Field(default=None, max_length=255)
     enabled: Literal[0, 1] | None = None
@@ -49,7 +55,7 @@ class CamOutFull(StrictModel):
     name: str
     enabled: int
     notify: int
-    protocol: str | None
+    protocol: str | None = Field(description=_PROTOCOL_DESCRIPTION)
     address: str | None
     port: int
     path: str
@@ -75,7 +81,7 @@ class CamOutRestricted(StrictModel):
     owner: int
     name: str
     enabled: int
-    protocol: str | None
+    protocol: str | None = Field(description=_PROTOCOL_DESCRIPTION)
     address: str | None
     port: int
     path: str

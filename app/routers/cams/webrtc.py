@@ -8,7 +8,7 @@ from app.core.config import settings
 from app.core.rate_limit import PointBudget
 from app.db.session import get_db
 from app.core.errors import AppError
-from app.services import webrtc_manager
+from app.services import ufanet_live, webrtc_manager
 from app.services.cluster.identity import worker_enabled
 
 from app.routers.cams._common import _get_cam_for_access, router
@@ -72,9 +72,7 @@ async def webrtc_stream(
         await websocket.close(code=1008, reason="Слишком много подключений")
         return
 
-    if cam.connection_resource_id is not None:
-        await websocket.close(code=1008, reason="Для облачной камеры доступен HLS")
-        return
+    cloud = cam.connection_resource_id is not None
     if not worker_enabled(settings, "webrtc"):
         await websocket.close(code=1008, reason="WebRTC отключён на этой ноде")
         return
@@ -96,10 +94,15 @@ async def webrtc_stream(
         ended.set()
     print(f"[WebRTC] Session ID: {session_id}")
 
+    relay = None
     try:
         # Create WebRTC peer connection
         print(f"[WebRTC] Creating peer connection...")
-        pc = await webrtc_manager.create_session(cam, session_id, on_end=on_stream_end)
+        if cloud:
+            relay = await ufanet_live.Relay.open(db, cam)
+            await webrtc_manager.create_session(cam, session_id, on_end=on_stream_end, relay=relay)
+        else:
+            await webrtc_manager.create_session(cam, session_id, on_end=on_stream_end)
         print(f"[WebRTC] Peer connection created")
 
         # Create offer from server side
@@ -111,10 +114,12 @@ async def webrtc_stream(
         await websocket.send_json({"type": "offer", "sdp": offer_sdp})
         print(f"[WebRTC] Sent offer to client")
 
-        # Handle signaling messages
+        # Don't hold a cloud relay indefinitely if the peer never answers the offer.
+        answer_deadline = asyncio.get_running_loop().time() + 30 if cloud else None
         while True:
             try:
-                message = await _receive_or_end(websocket, ended)
+                async with asyncio.timeout_at(answer_deadline):
+                    message = await _receive_or_end(websocket, ended)
                 if message is None:  # the video stream ended
                     track = ended_track[0]
                     print(f"[WebRTC] Stream ended ({track.end_reason}), closing session {session_id}")
@@ -141,6 +146,7 @@ async def webrtc_stream(
                 print(f"[WebRTC] Processing answer (SDP length: {len(sdp)})")
                 try:
                     await webrtc_manager.handle_answer(session_id, sdp)
+                    answer_deadline = None
                     print(f"[WebRTC] Answer processed, connection established")
                 except webrtc_manager.WebRTCStreamError as exc:
                     print(f"[WebRTC] Error handling answer: {exc}")
@@ -158,12 +164,25 @@ async def webrtc_stream(
                 await websocket.send_json({"type": "error", "message": f"Неизвестный тип сообщения: {msg_type}"})
 
     except Exception as exc:
-        print(f"[WebRTC] Exception in handler: {exc}")
-        import traceback
-        traceback.print_exc()
+        if cloud:
+            # The upstream exception may include the provider URL or credentials.
+            print(f"[WebRTC] Ufanet stream failed ({type(exc).__name__})")
+            try:
+                await websocket.send_json({"type": "error", "message": "Прямой поток Уфанет недоступен"})
+                await websocket.close(code=1011, reason="Поток недоступен")
+            except (OSError, RuntimeError, WebSocketDisconnect):
+                pass
+        else:
+            print(f"[WebRTC] Exception in handler: {exc}")
+            import traceback
+            traceback.print_exc()
     finally:
         print(f"[WebRTC] Closing session {session_id}")
-        await webrtc_manager.close_session(session_id)
+        try:
+            await webrtc_manager.close_session(session_id)
+        finally:
+            if relay is not None:
+                await relay.close()
         try:
             await websocket.close()
             print(f"[WebRTC] WebSocket closed")

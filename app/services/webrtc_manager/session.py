@@ -19,6 +19,7 @@ import av
 
 from app.core.config import settings
 from app.models.cams import Cam
+from app.services.ufanet_live import Relay
 from app.services.rtsp_url import build_rtsp_url as _build_rtsp_url
 
 from app.services.webrtc_manager import process as procs
@@ -55,6 +56,7 @@ async def create_session(
     cam: Cam,
     session_id: str,
     on_end: Callable[[RTSPVideoStreamTrack], None] | None = None,
+    *, relay: Relay | None = None,
 ) -> RTCPeerConnection:
     """Create new WebRTC peer connection for a camera.
 
@@ -67,15 +69,16 @@ async def create_session(
         configuration=RTCConfiguration(iceServers=ice_servers)
     )
 
-    # Create and add video track immediately
-    rtsp_url = _build_rtsp_url(cam)
-    # Audio only when the camera's stream has it: decided here, before the offer is made
-    try:
-        with_audio = await hub_has_audio(cam.id)
-    except Exception:
-        logger.exception("webrtc: audio check failed for cam %s, no audio", cam.id)
-        with_audio = False
-    video_track = RTSPVideoStreamTrack(rtsp_url, cam_id=cam.id, on_end=on_end, audio=with_audio)
+    # The direct paths (RTSP and Ufanet relay) are video-only; hub audio is optional.
+    with_audio = False
+    if relay is None:
+        try:
+            with_audio = await hub_has_audio(cam.id)
+        except Exception:
+            logger.exception("webrtc: audio check failed for cam %s, no audio", cam.id)
+        video_track = RTSPVideoStreamTrack(_build_rtsp_url(cam), cam_id=cam.id, on_end=on_end, audio=with_audio)
+    else:
+        video_track = RTSPVideoStreamTrack('', cam_id=cam.id, on_end=on_end, relay=relay)
 
     # Add track with sendonly transceiver
     pc.addTransceiver(video_track, direction="sendonly")

@@ -10,7 +10,7 @@ WEBSOCKET_CONTRACT = {
     "description": (
         "Соединитесь с ?token=, дождитесь серверного offer, установите его как remote description, "
         "передайте answer и затем локальные ICE-кандидаты. Видео и возможное аудио идут по WebRTC; "
-        "WebSocket переносит только сигнализацию. Облачным камерам доступен HLS."
+        "WebSocket переносит только сигнализацию. Камеры Уфанета поддерживают live WebRTC без звука."
     ),
     "parameters": [
         {"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}, "description": "ID камеры."},
@@ -32,7 +32,7 @@ WEBSOCKET_CONTRACT = {
                   "example": {"type": "error", "message": "SDP отсутствует"}},
     },
     "close": [
-        {"code": 1008, "description": "До accept: отключено, нет доступа, лимит или облачная камера; клиент обычно видит отказ HTTP handshake (403), а не WebSocket close frame."},
+        {"code": 1008, "description": "До accept: отключено, нет доступа или превышен лимит; клиент обычно видит отказ HTTP handshake (403), а не WebSocket close frame."},
         {"code": 1012, "description": "Источник перезапущен: сервер отправляет error и предлагает переподключиться."},
         {"code": 1011, "description": "Источник недоступен: сервер отправляет error и предлагает переподключиться позже."},
     ],
