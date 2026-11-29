@@ -418,9 +418,11 @@ async def test_motion_orphans_of_a_crashed_run_are_reaped(env, monkeypatch):
     env.warm()
     s = make_session()
     await s.start()
-    assert await wait_until(lambda: env.hub.subscriber_count(1) == 1 and pids(env.pid_log))
-    pid = pids(env.pid_log)[0]
+    assert await wait_until(lambda: s.source == "hub" and s.ffmpeg_process is not None)
+    assert env.hub.subscriber_count(1) == 1
+    pid = s.ffmpeg_process.pid
     assert alive(pid)
+    assert any(entry.pid == pid for entry in ownership.Registry.load_previous(md_session.pool.registry_path())[1])
     # the app "crashes": registry stays on disk, nobody kills the decoder
     s.task.cancel()
     s._owned.clear()

@@ -117,7 +117,7 @@ async def test_linger_then_stop_ingest_keeps_running(mgr, args_log, sup):
     assert await wait_until(lambda: 1 not in sm._sessions)
     assert await wait_until(lambda: sup.hub.subscriber_count(1) == 0)
     assert sup.is_running(1) and sup.hub.get(1).online.is_set()  # ingest untouched
-    assert ownership.Registry.load_previous(sm._registry_path())[1] == []
+    assert await wait_until(lambda: ownership.Registry.load_previous(sm._registry_path())[1] == [])
 
 
 async def test_viewer_in_linger_attaches_instantly(mgr, args_log):

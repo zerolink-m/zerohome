@@ -41,4 +41,4 @@ jobs:
         # ffmpeg/ffprobe are required: recording tests call ffprobe and the real-ffmpeg tests
         # are no longer skipped. Tests set their own dummy env and use in-memory SQLite;
         # no .env or DB needed.
-        run: python -m pytest
+        run: python -m pytest -n auto --maxprocesses=8 --durations=10
