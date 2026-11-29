@@ -38,6 +38,7 @@ from app.services import (
     switch_sync,
     tuya_client_pool,
     tuya_events,
+    ufanet_ucams,
     webrtc_manager,
 )
 
@@ -121,6 +122,8 @@ async def lifespan(app: FastAPI):
         await tuya_client_pool.close_all()
         await hls_manager.stop_cleanup_task()
         await webrtc_manager.stop_all_sessions()
+        await connection_sync.stop()
+        await ufanet_ucams.close_all()
         await motion_cleanup.stop()
         await auth.stop_session_cleanup()
         await session_activity.stop()  # flush pending last_seen before the process exits

@@ -1,4 +1,5 @@
 """Authenticated Ucams media access with bounded, public-only upstream requests."""
+import asyncio
 import hashlib
 import base64
 import ipaddress
@@ -15,11 +16,11 @@ from app.core.codes import BAD_GATEWAY, OBJECT_NOT_FOUND
 from app.core.errors import AppError
 from app.core.config import settings
 from app.models.connection import Connection, ConnectionCredentials, ConnectionResource
+from app.services import ufanet_ucams
 
 
 class PublicResolver(AbstractResolver):
     async def resolve(self, host, port=0, family=socket.AF_INET):
-        import asyncio
         entries = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
         if not entries or any(not ipaddress.ip_address(item[4][0]).is_global for item in entries):
             raise ValueError('Ucams host resolves to a non-public address')
@@ -66,15 +67,20 @@ async def check_camera(db, cam):
 
 
 async def camera_details(db, cam):
-    resource, conn, creds = await check_camera(db, cam)
+    resource, _, creds = await check_camera(db, cam)
+    number = resource.external_id
+
+    async def fetch_details(client):
+        cameras = await client.get_camera_details([number])
+        if len(cameras) != 1 or cameras[0].number != number:
+            raise ValueError('Camera unavailable')
+        return cameras[0]
+
     try:
-        from ufanet_async import UfanetClient, UfanetConfig
-        async with UfanetClient(UfanetConfig(contract=creds.credentials['contract'], password=creds.credentials['password'])) as client:
-            await client.ucams.login()
-            cameras = await client.ucams.get_camera_details([resource.external_id])
-            if len(cameras) != 1 or cameras[0].number != resource.external_id:
-                raise ValueError('Camera unavailable')
-            return cameras[0]
+        return await ufanet_ucams.request(
+            resource.connection_id, creds.credentials['contract'], creds.credentials['password'],
+            fetch_details, description=f'camera details for camera {cam.id}',
+        )
     except Exception as exc:
         raise AppError(BAD_GATEWAY, 'Ucams unavailable') from exc
 

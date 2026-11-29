@@ -10,7 +10,7 @@ from app.services.connection_sync import ufanet_sync
 
 @pytest.mark.asyncio
 async def test_older_sync_cannot_overwrite_newer_result(sessionmaker_, mk_user, monkeypatch):
-    import ufanet_async
+    from ufanet_async import services
 
     owner = await mk_user("sync-race@example.org")
     async with sessionmaker_() as db:
@@ -26,7 +26,7 @@ async def test_older_sync_cannot_overwrite_newer_result(sessionmaker_, mk_user, 
 
     class FakeClient:
         def __init__(self, config):
-            self.ucams = self.smart_home = self
+            pass
 
         async def __aenter__(self):
             return self
@@ -46,7 +46,11 @@ async def test_older_sync_cannot_overwrite_newer_result(sessionmaker_, mk_user, 
     async def skuds(client):
         return []
 
-    monkeypatch.setattr(ufanet_async, "UfanetClient", FakeClient)
+    async def request(connection_id, contract, password, operation, *, description):
+        return await operation(None)
+
+    monkeypatch.setattr(ufanet_sync.ufanet_ucams, "request", request)
+    monkeypatch.setattr(services, "SmartHomeClient", FakeClient)
     monkeypatch.setattr(ufanet_sync, "_cameras", cameras)
     monkeypatch.setattr(ufanet_sync, "_skuds", skuds)
 
@@ -66,7 +70,7 @@ async def test_older_sync_cannot_overwrite_newer_result(sessionmaker_, mk_user, 
 
 @pytest.mark.asyncio
 async def test_disable_during_fetch_discards_result(sessionmaker_, mk_user, monkeypatch):
-    import ufanet_async
+    from ufanet_async import services
 
     owner = await mk_user("sync-disable@example.org")
     async with sessionmaker_() as db:
@@ -81,7 +85,7 @@ async def test_disable_during_fetch_discards_result(sessionmaker_, mk_user, monk
 
     class FakeClient:
         def __init__(self, config):
-            self.ucams = self.smart_home = self
+            pass
 
         async def __aenter__(self):
             return self
@@ -97,7 +101,11 @@ async def test_disable_during_fetch_discards_result(sessionmaker_, mk_user, monk
     async def skuds(client):
         return []
 
-    monkeypatch.setattr(ufanet_async, "UfanetClient", FakeClient)
+    async def request(connection_id, contract, password, operation, *, description):
+        return await operation(None)
+
+    monkeypatch.setattr(ufanet_sync.ufanet_ucams, "request", request)
+    monkeypatch.setattr(services, "SmartHomeClient", FakeClient)
     monkeypatch.setattr(ufanet_sync, "_cameras", cameras)
     monkeypatch.setattr(ufanet_sync, "_skuds", skuds)
 
@@ -120,7 +128,7 @@ async def test_disable_during_fetch_discards_result(sessionmaker_, mk_user, monk
 
 @pytest.mark.asyncio
 async def test_empty_skud_catalog_is_successful_and_can_restore_resources(sessionmaker_, mk_user, monkeypatch):
-    import ufanet_async
+    from ufanet_async import services
 
     owner = await mk_user("skud-empty@example.org")
     async with sessionmaker_() as db:
@@ -139,7 +147,7 @@ async def test_empty_skud_catalog_is_successful_and_can_restore_resources(sessio
 
     class FakeClient:
         def __init__(self, config):
-            self.ucams = self.smart_home = self
+            pass
 
         async def __aenter__(self):
             return self
@@ -150,7 +158,11 @@ async def test_empty_skud_catalog_is_successful_and_can_restore_resources(sessio
     async def empty(client):
         return []
 
-    monkeypatch.setattr(ufanet_async, "UfanetClient", FakeClient)
+    async def request(connection_id, contract, password, operation, *, description):
+        return await operation(None)
+
+    monkeypatch.setattr(ufanet_sync.ufanet_ucams, "request", request)
+    monkeypatch.setattr(services, "SmartHomeClient", FakeClient)
     monkeypatch.setattr(ufanet_sync, "_cameras", empty)
     monkeypatch.setattr(ufanet_sync, "_skuds", empty)
     async with sessionmaker_() as db:

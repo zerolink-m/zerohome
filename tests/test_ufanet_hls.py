@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -10,10 +11,107 @@ from tests.conftest import mint_test_token
 
 
 @pytest.mark.asyncio
+async def test_parallel_ucams_requests_share_login_and_renew_expired_session(monkeypatch):
+    from ufanet_async import services
+    from ufanet_async.exceptions import AuthenticationError
+
+    from app.services import ufanet_ucams
+
+    clients = []
+
+    class FakeClient(services.UcamsClient):
+        def __init__(self, config):
+            self.config = config
+            self.closed = False
+            clients.append(self)
+
+        async def start(self):
+            pass
+
+        async def login(self):
+            await asyncio.sleep(0)
+
+        async def close(self):
+            self.closed = True
+
+    async def get_details(client):
+        await asyncio.sleep(0)
+        return client
+
+    async def get_after_expiry(client):
+        if client is clients[0]:
+            raise AuthenticationError("expired")
+        return client
+
+    async def request(operation, password="initial"):
+        return await ufanet_ucams.request(81, "test", password, operation, description="test details")
+
+    monkeypatch.setattr(services, "UcamsClient", FakeClient)
+    try:
+        assert await asyncio.gather(*(request(get_details) for _ in range(10))) == [clients[0]] * 10
+        assert len(clients) == 1
+        assert await asyncio.gather(*(request(get_after_expiry) for _ in range(10))) == [clients[1]] * 10
+        assert len(clients) == 2 and clients[0].closed
+        assert await request(get_details, password="rotated") is clients[2]
+        assert clients[1].closed
+    finally:
+        await ufanet_ucams.close_all()
+    assert all(client.closed for client in clients)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, attempts", [(503, 2), (403, 1)])
+async def test_ucams_retries_transient_camera_details_failure(monkeypatch, status, attempts):
+    from ufanet_async import services
+    from ufanet_async.exceptions import HTTPError
+
+    from app.core.errors import AppError
+    from app.services import ufanet_media, ufanet_ucams
+
+    camera = SimpleNamespace(number="001")
+    calls = []
+
+    async def check_camera(db, cam):
+        resource = SimpleNamespace(external_id=camera.number, connection_id=1)
+        creds = SimpleNamespace(credentials={"contract": "test", "password": "test"})
+        return resource, None, creds
+
+    class FakeClient:
+        def __init__(self, config):
+            self.config = config
+
+        async def start(self):
+            return self
+
+        async def close(self):
+            pass
+
+        async def login(self):
+            pass
+
+        async def get_camera_details(self, numbers):
+            calls.append(numbers)
+            if len(calls) == 1:
+                raise HTTPError(status, "POST", "/cameras")
+            return [camera]
+
+    monkeypatch.setattr(ufanet_media, "check_camera", check_camera)
+    monkeypatch.setattr(services, "UcamsClient", FakeClient)
+    cam = SimpleNamespace(id=13)
+    if status == 503:
+        assert await ufanet_media.camera_details(None, cam) is camera
+    else:
+        with pytest.raises(AppError, match="Ucams unavailable"):
+            await ufanet_media.camera_details(None, cam)
+    assert calls == [[camera.number]] * attempts
+    await ufanet_ucams.close_all()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('archive', [False, True])
 async def test_cloud_hls_playlist_and_resource(client, mk_user, sessionmaker_, monkeypatch, archive):
-    import ufanet_async
-    from app.services import ufanet_media
+    from ufanet_async import services
+    from app.services import ufanet_media, ufanet_ucams
 
     owner = await mk_user('hls-owner@example.org')
     other = await mk_user('hls-other@example.org')
@@ -30,12 +128,12 @@ async def test_cloud_hls_playlist_and_resource(client, mk_user, sessionmaker_, m
         connection_id = connection.id
         await db.commit()
 
-    class FakeClient:
+    class FakeClient(services.UcamsClient):
         def __init__(self, config):
-            self.ucams = self
-        async def __aenter__(self):
+            self.config = config
+        async def start(self):
             return self
-        async def __aexit__(self, *args):
+        async def close(self):
             pass
         async def login(self):
             return True
@@ -53,7 +151,7 @@ async def test_cloud_hls_playlist_and_resource(client, mk_user, sessionmaker_, m
         assert url.endswith('seg.ts?token=upstream-secret')
         return b'segment', 'video/mp2t'
 
-    monkeypatch.setattr(ufanet_async, 'UfanetClient', FakeClient)
+    monkeypatch.setattr(services, 'UcamsClient', FakeClient)
     monkeypatch.setattr(ufanet_media, 'fetch', fake_fetch)
     monkeypatch.setattr(settings, 'HLS_ENABLED', True)
     token = await mint_test_token(owner)
@@ -69,6 +167,7 @@ async def test_cloud_hls_playlist_and_resource(client, mk_user, sessionmaker_, m
     denied = await client.get(path.replace(token, await mint_test_token(other)))
     assert denied.status_code in (403, 404)
     assert len(calls) == 2
+    await ufanet_ucams.close_all()
     async with sessionmaker_() as db:
         connection = await db.get(Connection, connection_id)
         connection.enabled = 0
@@ -76,10 +175,11 @@ async def test_cloud_hls_playlist_and_resource(client, mk_user, sessionmaker_, m
     revoked = await client.get(str(response.url.join(segment)))
     assert revoked.status_code == 404
     assert len(calls) == 2
+    await ufanet_ucams.close_all()
 
 
 def test_segment_descriptor_survives_playlist_window_and_is_bound(monkeypatch):
-    from app.services import ufanet_media
+    from app.services import ufanet_media, ufanet_ucams
 
     monkeypatch.setattr(settings, 'JWT_SECRET_SHARE', 'shared-test-secret')
     old = 'https://cam.ufanet.ru/old.ts?token=private'

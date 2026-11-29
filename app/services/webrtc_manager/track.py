@@ -18,7 +18,7 @@ from app.services.rtsp_url import mask_credentials
 from app.services.webrtc_manager import process as procs
 from app.services.webrtc_manager.audio import AudioPipe, MediaClock
 from app.services.webrtc_manager.ice import WebRTCStreamError
-from app.services.webrtc_manager.probe import DEFAULT_FPS, ProbeError, StreamInfo, has_audio, probe_fmp4
+from app.services.webrtc_manager.probe import DEFAULT_FPS, ProbeError, StreamInfo, has_audio, parse_probe_json, probe_fmp4
 
 logger = logging.getLogger(__name__)
 
@@ -278,8 +278,8 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
             settings.FFPROBE_BINARY,
             "-v", "error",
             "-select_streams", "v:0",
-            "-show_entries", "stream=width,height,avg_frame_rate",
-            "-of", "csv=p=0",
+            "-show_entries", "stream=width,height,avg_frame_rate,r_frame_rate",
+            "-of", "json",
             *(ufanet_live.input_options(self.relay.url, probe=True) if self.relay is not None
               else ["-rtsp_transport", "tcp", self.rtsp_url]),
         ]
@@ -307,18 +307,14 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
             err_msg = mask_credentials(stderr.decode(errors="replace").strip())[:200] if stderr else "unknown error"
             raise WebRTCStreamError(f"ffprobe не смог прочитать поток: {err_msg}")
 
-        # HLS may list the same video under both program and stream sections.
         try:
-            parts = next(line for line in stdout.decode().splitlines() if line.strip()).split(',')
-            width, height = int(parts[0]), int(parts[1])
-            fps_parts = parts[2].split('/')
-            fps = float(fps_parts[0]) / float(fps_parts[1]) if len(fps_parts) == 2 else DEFAULT_FPS
-        except (ValueError, IndexError, ZeroDivisionError, StopIteration):
+            info = parse_probe_json(stdout.decode())
+        except (ProbeError, UnicodeDecodeError):
             raise WebRTCStreamError("Не удалось прочитать параметры видеопотока") from None
-        if width <= 0 or height <= 0:
-            raise WebRTCStreamError(f"Некорректное разрешение потока: {width}x{height}")
-        self._set_geometry(StreamInfo(width, height, fps))
-        logger.info("webrtc: cam %s stream %dx%d @ %.2f fps (direct)", self.cam_id, width, height, self._fps)
+        if info.width <= 0 or info.height <= 0:
+            raise WebRTCStreamError(f"Некорректное разрешение потока: {info.width}x{info.height}")
+        self._set_geometry(info)
+        logger.info("webrtc: cam %s stream %dx%d @ %.2f fps (direct)", self.cam_id, info.width, info.height, self._fps)
 
         try:
             owned = await procs.spawn(self._decoder_args("direct"), cam_id=self.cam_id, stdin=False)

@@ -296,11 +296,11 @@ OPTIONS учитывает глобальный rate limit.
 
 | Метод | Путь | Тело | Результат |
 |---|---|---|---|
-| GET | `/v1/system-settings` | List-query | `data.system_settings[]`, `data.settings`; `metadata.revision`; секретные значения маскируются |
-| GET | `/v1/system-settings/{key}` | — | `data.system_setting = {key, value}`, `metadata.revision`; секретное значение не раскрывается |
+| GET | `/v1/system-settings` | List-query | `data.system_settings[]`, `data.settings`; `metadata.revision` |
+| GET | `/v1/system-settings/{key}` | — | `data.system_setting = {key, value}`, `metadata.revision` |
 | PATCH | `/v1/system-settings/{key}` | Request object `data.setting.value` | Обновляет одно разрешённое глобальное значение; возвращает `data.system_setting`, `metadata.revision` и `metadata.restart_required: true` |
 
-Набор разрешённых ключей определяется runtime-конфигурацией приложения. В списке доступны сортировка и простой поиск по `key`; `filter` не поддерживается. Секреты не следует включать в логи.
+Доступ к этим маршрутам есть только у администратора. Ответы содержат сохранённые значения, включая секреты, и имеют заголовок `Cache-Control: private, no-store`. Набор разрешённых ключей определяется runtime-конфигурацией приложения. Список поддерживает сортировку и поиск по `key`.
 
 ### Ноды
 

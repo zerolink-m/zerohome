@@ -59,8 +59,8 @@ _node_query = list_query(
 )
 
 
-def _public_setting(row: GlobalSetting) -> dict:
-    return SettingOut(key=row.key, value=public_setting_value(row.key, row.value)).model_dump()
+def _system_setting(row: GlobalSetting) -> dict:
+    return SettingOut(key=row.key, value=row.value).model_dump()
 
 
 async def _bump_revision(db: AsyncSession) -> int:
@@ -187,10 +187,11 @@ async def list_system_settings(
     system = await db.get(SystemSettings, 1)
     return listing(
         "system_settings",
-        [_public_setting(row) for row in rows],
+        [_system_setting(row) for row in rows],
         query=query,
         total=total,
         metadata={"revision": system.revision if system else 0},
+        headers={"Cache-Control": "private, no-store"},
     )
 
 
@@ -206,7 +207,12 @@ async def get_system_setting(
     if row is None:
         raise AppError(codes.OBJECT_NOT_FOUND, "Setting not found")
     system = await db.get(SystemSettings, 1)
-    return single("system_setting", _public_setting(row), metadata={"revision": system.revision if system else 0})
+    return single(
+        "system_setting",
+        _system_setting(row),
+        metadata={"revision": system.revision if system else 0},
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 @router.patch("/system-settings/{key}", dependencies=[Depends(rate_limit("system_settings_write", capacity=30, per_minute=30))])
@@ -240,8 +246,9 @@ async def update_system_setting(
     await db.commit()
     return edited(
         "system_setting",
-        _public_setting(row),
+        _system_setting(row),
         metadata={"revision": revision, "restart_required": True},
+        headers={"Cache-Control": "private, no-store"},
     )
 
 

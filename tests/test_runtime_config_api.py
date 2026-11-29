@@ -29,6 +29,9 @@ class _Result:
     def scalars(self):
         return _Scalars(self._rows)
 
+    def scalar_one(self):
+        return next(iter(self._rows))
+
 
 class _MemoryDB:
     """Small DB double so these HTTP tests do not initialize SQLite or services."""
@@ -59,6 +62,8 @@ class _MemoryDB:
 
     async def execute(self, statement):
         entity = statement.column_descriptions[0]["entity"]
+        if entity is None:
+            return _Result([len(self.globals)])
         rows = {
             GlobalSetting: self.globals.values(),
             NodeSetting: self.node_settings.values(),
@@ -110,15 +115,20 @@ async def runtime_client():
 
 
 @pytest.mark.asyncio
-async def test_global_runtime_get_redacts_secrets_and_patch_requires_cursedapi_envelope(runtime_client):
+async def test_global_runtime_requires_admin_and_returns_stored_values(runtime_client):
     client, db = runtime_client
     admin = {"x-test-role": "admin"}
     got = await client.get("/v1/system-settings/JWT_SECRET_SHARE", headers=admin)
     assert got.status_code == 200
     assert got.json()["metadata"]["revision"] == 3
-    assert got.json()["data"]["system_setting"] == {"key": "JWT_SECRET_SHARE", "value": {"configured": True}}
-    assert "do-not-return-this" not in got.text
+    stored = {"key": "JWT_SECRET_SHARE", "value": "do-not-return-this"}
+    assert got.json()["data"]["system_setting"] == stored
+    assert got.headers["cache-control"] == "private, no-store"
     assert (await client.get("/v1/system-settings/JWT_SECRET_SHARE")).json()["code"] == "186"
+    listed = await client.get("/v1/system-settings", headers=admin)
+    assert stored in listed.json()["data"]["system_settings"]
+    assert listed.headers["cache-control"] == "private, no-store"
+    assert (await client.get("/v1/system-settings")).json()["code"] == "186"
 
     path = "/v1/system-settings/MOTION_DETECTION_ENABLED"
     raw = await client.patch(path, headers=admin, json={"MOTION_DETECTION_ENABLED": False})

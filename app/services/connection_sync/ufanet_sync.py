@@ -6,12 +6,12 @@ import time
 from sqlalchemy import select
 
 from app.models.connection import Connection, ConnectionCredentials, ConnectionResource
+from app.services import ufanet_ucams
 from app.services.connection_sync.ufanet_cameras import materialize_ufanet_cameras
 from app.services.connection_sync.ufanet_skuds import materialize_ufanet_skuds
 
 
 async def _cameras(client):
-    await client.login()
     result = []
     seen = set()
     page_number = 1
@@ -51,7 +51,8 @@ async def _skuds(client):
 
 
 async def sync_ufanet(db, connection_id: int) -> None:
-    from ufanet_async import UfanetClient, UfanetConfig
+    from ufanet_async import UfanetConfig
+    from ufanet_async.services import SmartHomeClient
 
     conn = (await db.execute(select(Connection).where(
         Connection.id == connection_id
@@ -69,13 +70,19 @@ async def sync_ufanet(db, connection_id: int) -> None:
 
     results = {}
     errors = {}
+    try:
+        results['camera'] = await ufanet_ucams.request(
+            connection_id, contract, password, _cameras, description='camera catalog',
+        )
+    except Exception as exc:
+        errors['camera'] = type(exc).__name__
+
     config = UfanetConfig(contract=contract, password=password)
-    async with UfanetClient(config) as client:
-        for name, fetch, service in (('camera', _cameras, client.ucams), ('skud', _skuds, client.smart_home)):
-            try:
-                results[name] = await fetch(service)
-            except Exception as exc:
-                errors[name] = type(exc).__name__
+    try:
+        async with SmartHomeClient(config) as client:
+            results['skud'] = await _skuds(client)
+    except Exception as exc:
+        errors['skud'] = type(exc).__name__
 
     conn = (await db.execute(select(Connection).where(
         Connection.id == connection_id

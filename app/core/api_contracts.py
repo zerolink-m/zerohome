@@ -334,9 +334,9 @@ def register_contracts():
     for endpoint, name, model in ((config.list_system_settings, "system_setting", SettingOut), (config.list_nodes, "node", NodeConfigurationOut), (cluster.list_assignments, "assignment", AssignmentOut)):
         plural = {"system_setting":"system_settings", "node":"nodes", "assignment":"assignments"}[name]
         CrudContract(name, plural, model).route("list", summary=f"Список: {plural}", description="Доступно администратору.", errors=(codes.FORBIDDEN_ROLE,))(endpoint)
-    _action(config.get_system_setting, "Получить системную настройку", response=SettingOut, result_key="system_setting", errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND), description="Только admin; секретные значения маскируются. metadata.revision содержит текущую ревизию.")
+    _action(config.get_system_setting, "Получить системную настройку", response=SettingOut, result_key="system_setting", errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND), description="Только admin. Ответ содержит сохранённое значение и текущую ревизию в metadata.revision.")
     _action(config.update_system_setting, "Обновить системную настройку", request=SettingPatch, key="setting", response=SettingOut, result_key="system_setting", code=codes.EDITED,
-            errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND), description="Только admin. metadata содержит revision и restart_required; секретные значения маскируются.")
+            errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND), description="Только admin. Ответ содержит сохранённое значение. metadata содержит revision и restart_required.")
     _action(config.get_node, "Получить настройки и возможности ноды", response=NodeConfigurationOut, result_key="node", errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND))
     _action(config.update_node, "Изменить настройки и возможности ноды", request=NodeConfigurationPatch, key="node", response=NodeConfigurationOut, result_key="node", code=codes.EDITED,
             errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND, codes.UNKNOWN_FIELD), description="Только admin. metadata содержит revision и restart_required.")
