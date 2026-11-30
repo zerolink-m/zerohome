@@ -142,7 +142,7 @@ class ReleaseTest(unittest.TestCase):
                          [':name', 'app/version.py', 'deleted', 'name [x].txt'])
         self.assertEqual(self.git('show', 'HEAD:app/version.py'), '# comment\nAPP_VERSION = "2.0.0"\n')
         self.assertEqual(self.git('show', '-s', '--format=%B', 'HEAD').strip(),
-                         'Explicit commit title\n\nCo-Authored-By: Claude Code <noreply@anthropic.com>')
+                         'Explicit commit title')
         self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
         self.assertEqual(self.git('diff', '--name-only').strip(), 'tracked')
         self.assertTrue((self.repo / 'name x.txt').exists())

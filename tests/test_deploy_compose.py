@@ -1,5 +1,6 @@
 """Compose profiles, node environment, migration lock and external-db updates."""
 import asyncio
+import gzip
 import importlib.util
 import json
 import os
@@ -366,7 +367,7 @@ def test_lock_script_uses_settings_fields_not_database_url():
         assert f"settings.{field}" in source
 
 
-def _run_update(tmp_path, extra):
+def _run_update(tmp_path, extra, command=None):
     fake = tmp_path / "docker"
     fake.write_text(f"#!{sys.executable}\n" + FAKE_DOCKER)
     fake.chmod(0o755)
@@ -381,12 +382,62 @@ def _run_update(tmp_path, extra):
     }
     env.pop("ZEROHOME_IMAGE", None)
     result = subprocess.run(
-        ["bash", str(ROOT / "deploy" / "update.sh")],
+        command or ["bash", str(ROOT / "deploy" / "update.sh")],
         env=env, capture_output=True, text=True,
     )
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     commands = [call["args"][5:] for call in calls if call["args"][0] == "compose"]
     return result, calls, commands
+
+
+@pytest.mark.parametrize("command", ["join", "update"])
+def test_control_defaults_to_no_migrations_on_external_db(tmp_path, command):
+    config = tmp_path / "deployment.conf"
+    config.write_text("DB_HOST=shared-db\n")
+    result, calls, commands = _run_update(
+        tmp_path, {"ZEROHOME_DEPLOY_CONFIG": str(config), "ZEROHOME_MIGRATE": ""},
+        [str(ROOT / "control.sh"), command],
+    )
+    assert result.returncode == 0, result.stderr
+    assert all(
+        call["args"][4].endswith("compose.external-db.yaml")
+        for call in calls if call["args"][0] == "compose"
+    )
+    assert [args for args in commands if args[0] == "run"] == [
+        ["run", "--rm", "--no-deps", "-e", "ZEROHOME_MIGRATE_WAIT=1", "migrate"]
+    ]
+    assert not any(args[0] == "exec" for args in commands)
+
+
+@pytest.mark.parametrize("mode", ["updated", "backup-fail"])
+def test_control_backs_up_builtin_mysql_without_stopping_app(tmp_path, mode):
+    config = tmp_path / "deployment.conf"
+    config.write_text("MYSQL_ROOT_PASSWORD=test-only\n")
+    result, _, commands = _run_update(
+        tmp_path, {"ZEROHOME_DEPLOY_CONFIG": str(config), "TEST_MODE": mode},
+        [str(ROOT / "control.sh"), "backup"],
+    )
+    assert len(commands) == 1 and commands[0][:3] == ["exec", "-T", "db"]
+    backups = list((tmp_path / "backups").glob("*.sql.gz"))
+    if mode == "backup-fail":
+        assert result.returncode != 0
+        assert not backups
+    else:
+        assert result.returncode == 0, result.stderr
+        assert len(backups) == 1
+        assert gzip.decompress(backups[0].read_bytes()) == b"-- test database backup\n"
+        assert backups[0].stat().st_mode & 0o777 == 0o600
+
+
+def test_control_stops_only_the_app(tmp_path):
+    config = tmp_path / "deployment.conf"
+    config.write_text("MYSQL_ROOT_PASSWORD=test-only\n")
+    result, _, commands = _run_update(
+        tmp_path, {"ZEROHOME_DEPLOY_CONFIG": str(config)},
+        [str(ROOT / "control.sh"), "stop"],
+    )
+    assert result.returncode == 0, result.stderr
+    assert commands == [["stop", "-t", "60", "app"]]
 
 
 def test_update_external_db_branch_does_not_call_mysqldump():
@@ -398,7 +449,8 @@ def test_update_external_db_branch_does_not_call_mysqldump():
     builtin_lines = body[else_at:]
     assert any("refusing automatic backup" in line for line in external_lines)
     assert not any("exec -T db" in line or "mysqldump --protocol" in line for line in external_lines)
-    assert any("mysqldump --protocol" in line for line in builtin_lines)
+    assert any("deploy/backup.sh" in line for line in builtin_lines)
+    assert "mysqldump --protocol" in (ROOT / "deploy" / "backup.sh").read_text()
     follower = _if_bodies(source, 'if [[ "$migrate_role" == 0 ]]; then')[0]
     assert not any("mysqldump" in line for line in follower)
 

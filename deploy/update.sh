@@ -26,6 +26,10 @@ else
     compose_file="$ROOT/templates/compose.yaml"
 fi
 compose=(docker compose --env-file "$CONFIG" -f "$compose_file")
+override="${ZEROHOME_COMPOSE_OVERRIDE:-$ROOT/compose.override.yaml}"
+if [[ -n "${ZEROHOME_COMPOSE_OVERRIDE:-}" || -f "$override" ]]; then
+    compose+=(-f "$override")
+fi
 
 # Unset means "this node migrates", including a first install and the existing
 # built-in updater. Additional nodes must set ZEROHOME_MIGRATE=0 explicitly.
@@ -35,7 +39,9 @@ case "${ZEROHOME_MIGRATE:-}" in
 esac
 
 # Never source the config as shell code or print its secrets.
-image="$("${compose[@]}" config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["app"]["image"])')"
+compose_config="$("${compose[@]}" config --format json)"
+image="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["app"]["image"])' <<< "$compose_config")"
+unset compose_config
 docker pull "$image"
 new_id="$(docker image inspect --format '{{.Id}}' "$image")"
 container="$("${compose[@]}" ps -aq app)"
@@ -76,13 +82,7 @@ trap 'printf "%s\n" "Deployment failed. App may be stopped; inspect logs and sch
 if [[ "$external" == 1 ]]; then
     printf '%s\n' 'External database: refusing automatic backup. This script will not run mysqldump and will not start a database container. Back up the external database yourself; schema migration still runs under the MySQL lock.'
 else
-    backup="$BACKUPS/$(date -u +%Y%m%dT%H%M%SZ)-$$.sql.gz"
-    # Stop writes before taking an InnoDB-consistent logical backup. Password stays
-    # inside the db container; pipefail prevents partial backups counting as success.
-    "${compose[@]}" exec -T db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump --protocol=socket -uroot --single-transaction --routines --events --triggers --no-tablespaces --set-gtid-purged=OFF --databases "$MYSQL_DATABASE"' | gzip > "$backup.partial"
-    gzip -t "$backup.partial"
-    mv "$backup.partial" "$backup"
-    printf 'Database backup saved to %s\n' "$backup"
+    bash "$ROOT/deploy/backup.sh" "$BACKUPS" "${compose[@]}"
 fi
 "${compose[@]}" run --rm --no-deps migrate
 "${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 180 app

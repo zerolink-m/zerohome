@@ -18,7 +18,6 @@ from urllib.parse import urlencode
 VERSION = 'app/version.py'
 WORKFLOW = '.github/workflows/ci.yml'
 BRANCH = 'refs/heads/main'
-TRAILER = 'Co-Authored-By: Claude Code <noreply@anthropic.com>'
 POLL_INTERVAL = 5
 
 
@@ -203,13 +202,10 @@ def commit(base, chosen, version, message):
                     raise ReleaseError(f'Git filters changed {VERSION}; refusing to commit.')
                 shutil.copyfile(alt, lock)
                 shutil.copymode(index, lock)
-                git('commit', '--cleanup=verbatim', '-m', f'{message}\n\n{TRAILER}', env=env, timeout=300)
+                git('commit', '--cleanup=verbatim', '-m', message, env=env, timeout=300)
                 sha, parent, actual_tree = git_text('show', '-s', '--format=%H%n%P%n%T', 'HEAD').splitlines()
                 if parent != base or tree != actual_tree or git_text('symbolic-ref', '-q', 'HEAD') != BRANCH:
                     raise ReleaseError(f'Commit {sha} differs from the prepared commit; inspect HEAD and index. No push.')
-                trailers = git_text('show', '-s', '--format=%(trailers:key=Co-Authored-By)', sha).splitlines()
-                if TRAILER not in trailers:
-                    raise ReleaseError(f'Commit {sha} is missing the expected attribution; inspect HEAD and index. No push.')
                 os.replace(lock, index)
                 lock = None  # Never remove a new lock acquired by Git after the replace.
                 return sha

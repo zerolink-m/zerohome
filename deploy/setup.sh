@@ -10,14 +10,16 @@ SERVICE=/etc/systemd/system/zerohome-update.service
 TIMER=/etc/systemd/system/zerohome-update.timer
 EXTERNAL_OVERRIDE=/etc/systemd/system/zerohome-update.service.d/external-db.conf
 DRY_RUN=0
+SETUP_MODE=
 
 usage() {
     cat <<'EOF'
-Usage: sudo bash deploy/setup.sh [--install-dir ABSOLUTE_PATH] [--config-dir ABSOLUTE_PATH] [--dry-run] [--help]
+Usage: sudo bash deploy/setup.sh [--mode builtin|external|follower] [--install-dir ABSOLUTE_PATH] [--config-dir ABSOLUTE_PATH] [--dry-run] [--help]
 
 Installs ZeroHome on a fresh Debian/Ubuntu amd64 host. It does not migrate an
 existing installation, remove packages, or delete Docker volumes/data.
 Defaults: --install-dir /opt/zerohome --config-dir /etc/zerohome.
+Use follower to join an initialized external database without migrations or admin bootstrap.
 EOF
 }
 
@@ -25,6 +27,11 @@ while (($#)); do
     case "$1" in
         --help|-h) usage; exit 0 ;;
         --dry-run) DRY_RUN=1; shift ;;
+        --mode)
+            case "${2:-}" in
+                builtin|external|follower) SETUP_MODE=$2; shift 2 ;;
+                *) printf '%s\n' '--mode must be builtin, external or follower' >&2; exit 2 ;;
+            esac ;;
         --install-dir)
             (($# >= 2)) || { printf '%s\n' '--install-dir requires a path' >&2; exit 2; }
             INSTALL_DIR=$2; shift 2 ;;
@@ -62,7 +69,7 @@ SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 if [[ "$DRY_RUN" == 1 ]]; then
     printf 'Dry run only. Source checkout: %s\n' "$SOURCE_DIR"
     printf 'Install directory: %s\nConfiguration directory: %s\n' "$INSTALL_DIR" "$CONFIG_DIR"
-    printf 'Would validate Debian/Ubuntu amd64, inspect Docker conflicts, optionally install Docker from its official apt repository, create root-only config, deploy via deploy/update.sh, bootstrap the first admin, and enable updates when approved. No changes made.\n'
+    printf 'Mode: %s\nWould validate Debian/Ubuntu amd64, inspect Docker conflicts, optionally install Docker, write root-only config and deploy via deploy/update.sh. No changes made.\n' "${SETUP_MODE:-interactive}"
     exit 0
 fi
 [[ "$EUID" == 0 ]] || fail "run with sudo or as root"
@@ -110,14 +117,20 @@ if [[ -d "$CONFIG_DIR" ]] && find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 -print -
     fail "$CONFIG_DIR is not empty; refusing to overwrite existing configuration"
 fi
 
-printf '%s\n' 'Select database:' '  1) Built-in MySQL 8.4.8 container' '  2) Existing external MySQL'
-read -r -p 'Choice [1/2]: ' DB_CHOICE
-case "$DB_CHOICE" in
-    1) DB_MODE=builtin ;;
-    2) DB_MODE=external ;;
-    *) fail "choose 1 or 2" ;;
-esac
-if [[ "$DB_MODE" == external ]]; then
+DB_MODE=$SETUP_MODE
+if [[ -z "$DB_MODE" ]]; then
+    printf '%s\n' 'Select database:' '  1) Built-in MySQL 8.4.8 container' '  2) External MySQL for a new installation' '  3) Join an existing ZeroHome database'
+    read -r -p 'Choice [1/2/3]: ' DB_CHOICE
+    case "$DB_CHOICE" in
+        1) DB_MODE=builtin ;;
+        2) DB_MODE=external ;;
+        3) DB_MODE=follower ;;
+        *) fail "choose 1, 2 or 3" ;;
+    esac
+fi
+if [[ "$DB_MODE" == follower ]]; then
+    ENABLE_TIMER=0
+elif [[ "$DB_MODE" == external ]]; then
     ask_yes "Confirm external DB backup and approval to run schema migrations?" \
         || fail "external DB migration was not approved"
     ask_yes "Enable unattended updates/migrations for the external DB? You confirmed its backup and maintenance process." \
@@ -160,17 +173,25 @@ fi
 install -d -o root -g root -m 0700 "$CONFIG_DIR"
 python3 "$INSTALL_DIR/deploy/setup_config.py" --mode "$DB_MODE" --config-dir "$CONFIG_DIR"
 
-if [[ "$DB_MODE" == builtin ]]; then
+if [[ "$DB_MODE" == follower ]]; then
+    (cd "$INSTALL_DIR" && ZEROHOME_DEPLOY_CONFIG="$CONFIG_DIR/deployment.conf" ZEROHOME_EXTERNAL_DB=1 ZEROHOME_MIGRATE=0 bash ./deploy/update.sh)
+elif [[ "$DB_MODE" == builtin ]]; then
     export COMPOSE_DISABLE_ENV_FILE=1
+    unset ZEROHOME_EXTERNAL_DB ZEROHOME_MIGRATE
     docker compose --env-file "$CONFIG_DIR/deployment.conf" -f "$INSTALL_DIR/templates/compose.yaml" pull db
     (cd "$INSTALL_DIR" && ZEROHOME_DEPLOY_CONFIG="$CONFIG_DIR/deployment.conf" bash ./deploy/update.sh)
 else
     export ZEROHOME_EXTERNAL_DB=1
-    (cd "$INSTALL_DIR" && ZEROHOME_DEPLOY_CONFIG="$CONFIG_DIR/deployment.conf" ZEROHOME_EXTERNAL_DB=1 bash ./deploy/update.sh)
+    (cd "$INSTALL_DIR" && ZEROHOME_DEPLOY_CONFIG="$CONFIG_DIR/deployment.conf" ZEROHOME_EXTERNAL_DB=1 ZEROHOME_MIGRATE=1 bash ./deploy/update.sh)
 fi
 
 if ! python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/v1/health", timeout=5).read()' >/dev/null 2>&1; then
     fail "app health check failed; deployment files/data were preserved; inspect docker compose logs"
+fi
+
+if [[ "$DB_MODE" == follower ]]; then
+    printf '\n%s\n' 'ZeroHome is healthy at http://127.0.0.1:8000. Use the administrator account from the shared database.'
+    exit 0
 fi
 
 printf '\n%s\n' 'Create the first administrator now. Password input is hidden.'

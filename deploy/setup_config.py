@@ -102,20 +102,21 @@ def prompt_values(mode: str) -> dict[str, str]:
         confirmation = getpass.getpass("Repeat database password: ")
         if values["DB_PASSWORD"] != confirmation:
             raise RuntimeError("database passwords did not match")
-        if not input("Confirm an external-database backup exists and migration is approved (type YES): ").strip() == "YES":
+        if mode == "external" and input("Confirm an external-database backup exists and migration is approved (type YES): ").strip() != "YES":
             raise RuntimeError("external DB backup/migration confirmation was not provided")
     return values
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("builtin", "external"), required=True)
+    parser.add_argument("--mode", choices=("builtin", "external", "follower"), required=True)
     parser.add_argument("--config-dir", type=Path, default=Path("/etc/zerohome"))
     args = parser.parse_args()
     if not sys.stdin.isatty():
         parser.error("interactive terminal required")
     try:
-        paths = write_config_pair(args.config_dir, args.mode, prompt_values(args.mode))
+        mode = "external" if args.mode == "follower" else args.mode
+        paths = write_config_pair(args.config_dir, mode, prompt_values(args.mode))
     except (ValueError, OSError, RuntimeError) as exc:
         print(f"Setup configuration failed: {exc}", file=sys.stderr)
         return 1
