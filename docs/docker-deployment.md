@@ -148,7 +148,7 @@ The app reads `DB_HOST`, `DB_PORT` (default 3306), `DB_USER`, `DB_PASSWORD` and 
 ZEROHOME_EXTERNAL_DB=1 sudo -E ./deploy/update.sh
 ```
 
-The script then uses `templates/compose.external-db.yaml`. It does not start a database container and it does not run `mysqldump`. That refusal is deliberate: back up the external database yourself before the run. Schema migration still runs, once, under the MySQL lock. The unattended timer is for the built-in single-node stack; do not enable it here unless backups are handled outside the script.
+The script uses the local `docker-compose.yml` if present and falls back to `templates/compose.external-db.yaml` otherwise. It does not start a database container and it does not run `mysqldump`. That refusal is deliberate: back up the external database yourself before the run. Schema migration still runs, once, under the MySQL lock. The unattended timer is for the built-in single-node stack; do not enable it here unless backups are handled outside the script.
 
 ### Second node
 

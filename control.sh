@@ -13,8 +13,9 @@ usage() {
 Usage: sudo ./control.sh [--mode builtin|external|host] [COMMAND]
 
 Commands: restart, install, install-external, join, update, rebuild, status, logs,
-          diagnose, backup, stop.
+          diagnose, backup, stop, compose-init.
 Without a command, opens the interactive menu.
+Use compose-init to copy the selected template to docker-compose.yml.
 Set ZEROHOME_DEPLOY_CONFIG to use a different deployment.conf.
 For an external database, update defaults to follower mode. Set
 ZEROHOME_MIGRATE=1 explicitly on the node responsible for migrations.
@@ -88,7 +89,7 @@ case "$action" in
         esac
         exec bash "$root/deploy/setup.sh" --mode "$setup_mode" --config-dir "$(dirname -- "$config")"
         ;;
-    restart|update|rebuild|status|logs|diagnose|backup|stop) ;;
+    restart|update|rebuild|status|logs|diagnose|backup|stop|compose-init) ;;
     *) fail 'Unknown command. See ./control.sh --help.' ;;
 esac
 
@@ -109,6 +110,7 @@ fi
 
 case "$mode" in
     host)
+        [[ "$action" != compose-init ]] || fail 'This installation already uses compose.host.yaml.'
         [[ -f compose.host.yaml ]] || fail "Missing $root/compose.host.yaml."
         compose=(docker compose --env-file /dev/null -f "$root/compose.host.yaml")
         ;;
@@ -119,7 +121,22 @@ case "$mode" in
         else
             template=compose.yaml
         fi
-        compose=(docker compose --env-file "$config" -f "$root/templates/$template")
+        compose_file="$root/templates/$template"
+        local_compose="$root/docker-compose.yml"
+        if [[ "$action" == compose-init ]]; then
+            if [[ -f "$local_compose" ]]; then
+                printf 'Using existing %s\n' "$local_compose"
+            else
+                [[ -f "$compose_file" ]] || fail "Missing $compose_file."
+                (set -o noclobber; cat -- "$compose_file" > "$local_compose")
+                printf 'Created %s\n' "$local_compose"
+            fi
+            exit 0
+        fi
+        if [[ -f "$local_compose" ]]; then
+            compose_file="$local_compose"
+        fi
+        compose=(docker compose --env-file "$config" -f "$compose_file")
         ;;
 esac
 override="${ZEROHOME_COMPOSE_OVERRIDE:-$root/compose.override.yaml}"

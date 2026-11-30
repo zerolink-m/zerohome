@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -407,6 +408,35 @@ def test_control_defaults_to_no_migrations_on_external_db(tmp_path, command):
         ["run", "--rm", "--no-deps", "-e", "ZEROHOME_MIGRATE_WAIT=1", "migrate"]
     ]
     assert not any(args[0] == "exec" for args in commands)
+
+
+def test_control_creates_and_uses_editable_compose_copy(tmp_path):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    for directory in ("deploy", "templates"):
+        shutil.copytree(ROOT / directory, checkout / directory)
+    control = shutil.copy2(ROOT / "control.sh", checkout)
+    config = tmp_path / "deployment.conf"
+    config.write_text("DB_HOST=shared-db\n")
+    env = {"ZEROHOME_DEPLOY_CONFIG": str(config), "ZEROHOME_MIGRATE": "0"}
+    init = [control, "compose-init"]
+    subprocess.run(init, env={**os.environ, **env}, check=True)
+    local = checkout / "docker-compose.yml"
+    assert local.read_bytes() == (ROOT / "templates/compose.external-db.yaml").read_bytes()
+    edited = local.read_text() + "\n# Site customization\n"
+    local.write_text(edited)
+    subprocess.run(init, env={**os.environ, **env}, check=True)
+    assert local.read_text() == edited
+
+    result, calls, _ = _run_update(tmp_path, env, [control, "update"])
+    assert result.returncode == 0, result.stderr
+    assert all(call["args"][4] == str(local) for call in calls if call["args"][0] == "compose")
+
+    previous_calls = len(calls)
+    result, calls, _ = _run_update(tmp_path, env, [control, "--mode", "builtin", "update"])
+    assert result.returncode != 0
+    assert "database layout does not match" in result.stderr
+    assert [call["args"][5:] for call in calls[previous_calls:]] == [["config", "--format", "json"]]
 
 
 @pytest.mark.parametrize("mode", ["updated", "backup-fail"])

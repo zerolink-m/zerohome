@@ -173,12 +173,18 @@ fi
 install -d -o root -g root -m 0700 "$CONFIG_DIR"
 python3 "$INSTALL_DIR/deploy/setup_config.py" --mode "$DB_MODE" --config-dir "$CONFIG_DIR"
 
+compose_mode=$DB_MODE
+if [[ "$compose_mode" == follower ]]; then
+    compose_mode=external
+fi
+ZEROHOME_DEPLOY_CONFIG="$CONFIG_DIR/deployment.conf" bash "$INSTALL_DIR/control.sh" --mode "$compose_mode" compose-init
+
 if [[ "$DB_MODE" == follower ]]; then
     (cd "$INSTALL_DIR" && ZEROHOME_DEPLOY_CONFIG="$CONFIG_DIR/deployment.conf" ZEROHOME_EXTERNAL_DB=1 ZEROHOME_MIGRATE=0 bash ./deploy/update.sh)
 elif [[ "$DB_MODE" == builtin ]]; then
     export COMPOSE_DISABLE_ENV_FILE=1
     unset ZEROHOME_EXTERNAL_DB ZEROHOME_MIGRATE
-    docker compose --env-file "$CONFIG_DIR/deployment.conf" -f "$INSTALL_DIR/templates/compose.yaml" pull db
+    docker compose --env-file "$CONFIG_DIR/deployment.conf" -f "$INSTALL_DIR/docker-compose.yml" pull db
     (cd "$INSTALL_DIR" && ZEROHOME_DEPLOY_CONFIG="$CONFIG_DIR/deployment.conf" bash ./deploy/update.sh)
 else
     export ZEROHOME_EXTERNAL_DB=1
@@ -195,12 +201,7 @@ if [[ "$DB_MODE" == follower ]]; then
 fi
 
 printf '\n%s\n' 'Create the first administrator now. Password input is hidden.'
-if [[ "$DB_MODE" == builtin ]]; then
-    compose_file="$INSTALL_DIR/templates/compose.yaml"
-else
-    compose_file="$INSTALL_DIR/templates/compose.external-db.yaml"
-fi
-docker compose --env-file "$CONFIG_DIR/deployment.conf" -f "$compose_file" \
+docker compose --env-file "$CONFIG_DIR/deployment.conf" -f "$INSTALL_DIR/docker-compose.yml" \
     exec -it app python -m deploy.bootstrap_admin
 
 if [[ "$ENABLE_TIMER" == 1 ]]; then

@@ -32,7 +32,7 @@ ZeroCams — сервер видеонаблюдения. Он ведёт кам
 
 `update` скачивает опубликованный образ. Для внешней БД команда по умолчанию обновляет дополнительную ноду без миграций. На узле, отвечающем за миграции, после бэкапа вызовите `sudo env ZEROHOME_MIGRATE=1 ./control.sh update`. `rebuild` собирает образ из локального кода для `compose.host.yaml` и проверяет ревизию MySQL перед заменой контейнера.
 
-Локальные порты и другие дополнения к Compose можно хранить в `compose.override.yaml` рядом с `control.sh`. Меню и updater используют этот файл автоматически. Другой путь можно задать через `ZEROHOME_COMPOSE_OVERRIDE`.
+Установщик копирует выбранный шаблон в `docker-compose.yml` в корне установки. В этом файле можно настраивать локальные порты. Для существующей установки создайте копию командой `sudo ./control.sh compose-init`. Меню и updater используют локальный файл, когда он есть. Можно также хранить дополнения в `compose.override.yaml` или указать другой файл через `ZEROHOME_COMPOSE_OVERRIDE`.
 
 `diagnose` проверяет подключение к MySQL из контейнера приложения и доступность медиа-портов активных соседей в режиме кластера. `backup` делает разовую копию встроенной MySQL во время работы приложения и сохраняет проверенный архив в `/var/backups/zerohome` или `ZEROHOME_BACKUP_DIR`. Копии внешней MySQL создаются на сервере БД. `stop` останавливает контейнер приложения, сохраняя БД и тома. При включённом таймере автообновление может снова запустить приложение.
 
@@ -60,7 +60,7 @@ sudo bash deploy/setup.sh --install-dir /srv/zerohome --config-dir /etc/zerohome
 INSTALL_DIR=/opt/zerohome
 CONFIG_DIR=/etc/zerohome
 sudo docker compose --env-file "$CONFIG_DIR/deployment.conf" \
-  -f "$INSTALL_DIR/templates/compose.yaml" exec -it app \
+  -f "$INSTALL_DIR/docker-compose.yml" exec -it app \
   python -m deploy.bootstrap_admin
 ```
 
@@ -90,7 +90,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now zerohome-update.timer
 ```
 
-Для каталогов, выбранных через `--install-dir` и `--config-dir`, задайте в командах выше фактические значения, например `INSTALL_DIR=/srv/zerohome` и `CONFIG_DIR=/etc/zerohome-prod`. В unit обязательно передайте `ZEROHOME_DEPLOY_CONFIG=$CONFIG_DIR/deployment.conf`, чтобы updater читал конфигурацию именно оттуда. Если используется внешняя БД, bootstrap запускайте с `-f "$INSTALL_DIR/templates/compose.external-db.yaml"`; в `[Service]` также добавьте `Environment=ZEROHOME_EXTERNAL_DB=1`.
+Для каталогов, выбранных через `--install-dir` и `--config-dir`, задайте в командах выше фактические значения, например `INSTALL_DIR=/srv/zerohome` и `CONFIG_DIR=/etc/zerohome-prod`. В unit обязательно передайте `ZEROHOME_DEPLOY_CONFIG=$CONFIG_DIR/deployment.conf`, чтобы updater читал конфигурацию именно оттуда. Если используется внешняя БД, в `[Service]` также добавьте `Environment=ZEROHOME_EXTERNAL_DB=1`.
 
 Для внешней БД установщик требует отдельное подтверждение резервной копии перед миграцией. Автообновление для неё включается только после второго явного подтверждения; иначе остаётся выключенным. Для встроенной MySQL update timer включается после успешного первого admin-bootstrap.
 
@@ -101,7 +101,7 @@ sudo systemctl enable --now zerohome-update.timer
 
 В окружении Compose задают параметры подключения к БД: `DB_NAME`, `DB_USER`, `DB_PASSWORD`, а для внешней БД также `DB_HOST` и при необходимости `DB_PORT`. Для встроенной базы нужен отдельный `MYSQL_ROOT_PASSWORD`, который не передаётся приложению. Параметры приложения хранятся в БД; `ZEROHOME_CONFIG` задаёт только файл окружения контейнера, по умолчанию `/etc/zerohome/app.conf`.
 
-Идентификатор ноды генерируется при первом старте и хранится в отдельном named volume; этот volume нельзя копировать между узлами. Настройки кластера и интеграций задаются в БД. Общий `CLUSTER_SECRET` нужен, когда приём медиа между узлами не ограничен loopback: секрет проверяет рукопожатие и не шифрует трафик. Схему мигрирует один узел. На нём `ZEROHOME_MIGRATE` не задают или ставят `1`, на остальных — `ZEROHOME_MIGRATE=0`. Внешняя база выбирается переменной `ZEROHOME_EXTERNAL_DB=1`. Скрипт `deploy/update.sh` сам берёт `templates/compose.yaml` или, при внешней базе, `templates/compose.external-db.yaml`.
+Идентификатор ноды генерируется при первом старте и хранится в отдельном named volume; этот volume нельзя копировать между узлами. Настройки кластера и интеграций задаются в БД. Общий `CLUSTER_SECRET` нужен, когда приём медиа между узлами не ограничен loopback: секрет проверяет рукопожатие и не шифрует трафик. Схему мигрирует один узел. На нём `ZEROHOME_MIGRATE` не задают или ставят `1`, на остальных — `ZEROHOME_MIGRATE=0`. Внешняя база выбирается переменной `ZEROHOME_EXTERNAL_DB=1`. Скрипт `deploy/update.sh` использует локальный `docker-compose.yml`. Если его ещё нет, скрипт берёт шаблон для выбранного режима MySQL.
 
 Ручной запуск без установщика (для оператора, который сам подготовил root-owned конфиги в `/etc/zerohome` и checkout в `/opt/zerohome`) со встроенной базой:
 
