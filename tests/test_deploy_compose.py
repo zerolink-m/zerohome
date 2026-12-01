@@ -471,6 +471,71 @@ def test_control_stops_only_the_app(tmp_path):
     assert commands == [["stop", "-t", "60", "app"]]
 
 
+@pytest.mark.parametrize("schema_matches", [True, False])
+def test_control_rebuild_remote_uses_committed_source_and_checks_schema(tmp_path, schema_matches):
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    (repo / "app").mkdir()
+    version = repo / "app/version.py"
+    version.write_text('APP_VERSION = "remote-version"\n')
+    (repo / "Dockerfile").write_text("FROM scratch\n")
+    git("add", "app/version.py", "Dockerfile")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "remote snapshot")
+    remote = tmp_path / "remote.git"
+    git("clone", "--bare", ".", str(remote))
+    git("remote", "add", "origin", str(remote))
+    version.write_text('APP_VERSION = "local-edit"\n')
+    (repo / ".env").write_text("LOCAL_ONLY=1\n")
+    (repo / "docker-compose.yml").write_text(
+        "name: test-host\nservices:\n  app:\n    image: test:stable\n"
+    )
+    config = repo / "deployment.conf"
+    config.write_text("DB_HOST=example\n")
+    control = shutil.copy2(ROOT / "control.sh", repo)
+    docker = tmp_path / "docker"
+    docker.write_text(f"#!{sys.executable}\n" + '''
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with Path(os.environ["CALL_LOG"]).open("a") as log:
+    log.write(json.dumps(args) + "\\n")
+if "build" in args:
+    override = Path(args[args.index("build") - 1])
+    build = json.loads(override.read_text())["services"]["app"]["build"]
+    context = Path(build["context"])
+    assert (context / "app/version.py").read_text() == 'APP_VERSION = "remote-version"\\n'
+    assert (context / "Dockerfile").is_file()
+    assert not (context / ".env").exists()
+    assert "VERSION=remote-version" in args
+elif "--check-heads" in args and os.environ["SCHEMA_MATCHES"] == "0":
+    sys.exit(1)
+''')
+    docker.chmod(0o755)
+    log = tmp_path / "calls"
+    result = subprocess.run(
+        [control, "rebuild"], cwd=repo, capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+             "ZEROHOME_BACKUP_DIR": str(tmp_path / "backups"), "CALL_LOG": str(log),
+             "ZEROHOME_DEPLOY_CONFIG": str(config),
+             "SCHEMA_MATCHES": str(int(schema_matches))},
+    )
+    assert (result.returncode == 0) == schema_matches, result.stderr
+    build, check, *deploy = [json.loads(line) for line in log.read_text().splitlines()]
+    assert check[-3:] == ["alembic", "current", "--check-heads"]
+    assert bool(deploy) == schema_matches
+    if deploy:
+        assert deploy[0][7:9] == ["up", "-d"]
+        assert deploy[0][6] == check[6] == build[6]
+    assert not Path(build[build.index("build") - 1]).parent.exists()
+    assert version.read_text() == 'APP_VERSION = "local-edit"\n'
+
+
 def test_update_external_db_branch_does_not_call_mysqldump():
     source = (ROOT / "deploy" / "update.sh").read_text()
     bodies = _if_bodies(source, 'if [[ "$external" == 1 ]]; then')

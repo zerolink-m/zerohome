@@ -12,13 +12,15 @@ usage() {
     cat <<'EOF'
 Usage: sudo ./control.sh [--mode builtin|external|host] [COMMAND]
 
-Commands: restart, install, install-external, join, update, rebuild, status, logs,
-          diagnose, backup, stop, compose-init.
+Commands: restart, install, install-external, join, update, rebuild,
+          status, logs, diagnose, backup, stop, compose-init, enable-auto-update, disable-auto-update.
 Without a command, opens the interactive menu.
 Use compose-init to copy the selected template to docker-compose.yml.
+Use rebuild to build origin/main with the active Compose configuration.
 Set ZEROHOME_DEPLOY_CONFIG to use a different deployment.conf.
 For an external database, update defaults to follower mode. Set
 ZEROHOME_MIGRATE=1 explicitly on the node responsible for migrations.
+The same default applies when installing an update timer for an external database.
 EOF
 }
 
@@ -43,12 +45,14 @@ ZeroHome
   2. Установить с встроенной MySQL
   3. Установить с внешней MySQL или подключить вторую ноду
   4. Обновить из реестра
-  5. Пересобрать из локального кода (compose.host.yaml)
+  5. Пересобрать из удалённого кода (origin/main)
   6. Статус контейнеров
   7. Логи приложения
   8. Проверить MySQL и связь с соседними нодами
   9. Сделать бэкап встроенной MySQL
  10. Остановить приложение
+ 11. Включить автообновление
+ 12. Выключить автообновление
   0. Выход
 EOF
     read -r -p 'Выбор: ' choice || exit 0
@@ -71,6 +75,8 @@ EOF
         8) action=diagnose ;;
         9) action=backup ;;
         10) action=stop ;;
+        11) action=enable-auto-update ;;
+        12) action=disable-auto-update ;;
         *) fail 'Неизвестный пункт меню.' ;;
     esac
 fi
@@ -89,15 +95,19 @@ case "$action" in
         esac
         exec bash "$root/deploy/setup.sh" --mode "$setup_mode" --config-dir "$(dirname -- "$config")"
         ;;
-    restart|update|rebuild|status|logs|diagnose|backup|stop|compose-init) ;;
+    disable-auto-update)
+        timer_state="$(systemctl show -p LoadState --value zerohome-update.timer)"
+        if [[ "$timer_state" != not-found ]]; then
+            systemctl disable --now zerohome-update.timer
+        fi
+        printf '%s\n' 'Автообновление выключено.'
+        exit 0
+        ;;
+    restart|update|rebuild|status|logs|diagnose|backup|stop|compose-init|enable-auto-update) ;;
     *) fail 'Unknown command. See ./control.sh --help.' ;;
 esac
 
 cd -- "$root"
-if [[ "$action" == rebuild ]]; then
-    [[ -z "$mode" || "$mode" == host ]] || fail 'Local rebuild requires --mode host and compose.host.yaml.'
-    mode=host
-fi
 if [[ -z "$mode" ]]; then
     if [[ -r "$config" ]]; then
         if grep -q '^MYSQL_ROOT_PASSWORD=' "$config"; then mode=builtin; else mode=external; fi
@@ -106,6 +116,53 @@ if [[ -z "$mode" ]]; then
     else
         fail "Missing $config. Run the appropriate installation command first."
     fi
+fi
+
+if [[ "$action" == enable-auto-update ]]; then
+    [[ "$mode" != host ]] || fail 'Для локальной сборки используется команда rebuild. Автообновление из реестра доступно для установок builtin и external.'
+    [[ -r "$config" ]] || fail "Cannot read $config."
+    service_state="$(systemctl show -p LoadState --value zerohome-update.service)"
+    timer_state="$(systemctl show -p LoadState --value zerohome-update.timer)"
+    [[ "$service_state" == loaded || "$service_state" == not-found ]] || fail "zerohome-update.service: $service_state"
+    [[ "$timer_state" == loaded || "$timer_state" == not-found ]] || fail "zerohome-update.timer: $timer_state"
+    if [[ "$service_state" == not-found ]]; then
+        # Quote the paths for unit-file parsing and escape systemd specifiers.
+        config_value=${config//\\/\\\\}
+        config_value=${config_value//\"/\\\"}
+        config_value=${config_value//%/%%}
+        update_path="$root/deploy/update.sh"
+        update_path=${update_path//\\/\\\\}
+        update_path=${update_path//\"/\\\"}
+        update_path=${update_path//%/%%}
+        [[ "$config$root" != *$'\n'* && "$config$root" != *$'\r'* ]] || fail 'Invalid path for the systemd service.'
+        (
+            umask 022
+            set -o noclobber
+            UPDATE_CONFIG_VALUE="$config_value" UPDATE_SCRIPT_PATH="$update_path" awk -v mode="$mode" '
+                /^WorkingDirectory=/ { next }
+                /^Environment=/ {
+                    if (mode == "external") {
+                        print "Environment=ZEROHOME_EXTERNAL_DB=1"
+                        print "Environment=ZEROHOME_MIGRATE=" (ENVIRON["ZEROHOME_MIGRATE"] == "1" ? 1 : 0)
+                    }
+                    print "Environment=\"ZEROHOME_DEPLOY_CONFIG=" ENVIRON["UPDATE_CONFIG_VALUE"] "\""
+                    next
+                }
+                /^ExecStart=/ {
+                    print "ExecStart=:\"" ENVIRON["UPDATE_SCRIPT_PATH"] "\""
+                    next
+                }
+                { print }
+            ' "$root/deploy/zerohome-update.service" > /etc/systemd/system/zerohome-update.service
+        )
+    fi
+    if [[ "$timer_state" == not-found ]]; then
+        (umask 022; set -o noclobber; cat "$root/deploy/zerohome-update.timer" > /etc/systemd/system/zerohome-update.timer)
+    fi
+    systemctl daemon-reload
+    systemctl enable --now zerohome-update.timer
+    printf '%s\n' 'Автообновление включено.'
+    exit 0
 fi
 
 case "$mode" in
@@ -173,7 +230,35 @@ case "$action" in
         exec env ZEROHOME_DEPLOY_CONFIG="$config" ZEROHOME_EXTERNAL_DB="$external" ZEROHOME_MIGRATE="$migrate" "$root/deploy/update.sh"
         ;;
     rebuild)
-        version="$(python3 -c 'from app.version import APP_VERSION; print(APP_VERSION)')"
+        origin="$(git remote get-url origin)"
+        remote_build="$(mktemp -d /tmp/zerohome-rebuild.XXXXXXXX)"
+        trap 'rm -r -- "$remote_build" </dev/null' EXIT
+        git clone --bare --no-local --depth=1 --single-branch --branch main --no-tags -- \
+            "$origin" "$remote_build/repository"
+        commit="$(git -C "$remote_build/repository" rev-parse HEAD)"
+        mkdir "$remote_build/source"
+        git -C "$remote_build/repository" archive "$commit" | tar -xf - -C "$remote_build/source"
+        printf 'Сборка origin/main, коммит %s\n' "$commit"
+        version="$(python3 - "$remote_build/source/app/version.py" <<'PY'
+import ast
+from pathlib import Path
+import sys
+
+for assignment in ast.parse(Path(sys.argv[1]).read_text()).body:
+    if isinstance(assignment, ast.Assign) and any(
+        isinstance(target, ast.Name) and target.id == "APP_VERSION" for target in assignment.targets
+    ):
+        version = ast.literal_eval(assignment.value)
+        if isinstance(version, str) and version:
+            print(version)
+            break
+else:
+    sys.exit("APP_VERSION missing from remote source")
+PY
+)"
+        printf '{"services":{"app":{"image":"zerohome-rebuild:%s","build":{"context":"%s","dockerfile":"Dockerfile"}}}}\n' \
+            "$commit" "$remote_build/source" > "$remote_build/build.json"
+        compose+=(-f "$remote_build/build.json")
         "${compose[@]}" build --build-arg "VERSION=$version" app
         "${compose[@]}" run --rm -T --no-deps --pull never app alembic current --check-heads
         "${compose[@]}" up -d --no-deps --no-build --pull never --wait --wait-timeout 180 app
