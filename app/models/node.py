@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from sqlalchemy import BigInteger, Integer, JSON, String, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, Integer, JSON, String, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -49,3 +49,4 @@ class Assignment(Base):
     # Random id of the process that holds a live lease. Same NODE_ID in another
     # process does not match, so it cannot renew or adopt the row until it expires.
     holder: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    motion_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())

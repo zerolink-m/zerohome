@@ -9,6 +9,7 @@ import time
 
 from app.core.config import settings
 from app.models.cams import Cam
+from app.services import stats_collector
 from app.services.ingest import consumer
 from app.services.rtsp_url import build_rtsp_url, mask_credentials
 
@@ -284,27 +285,47 @@ async def get_live_snapshot(cam: Cam) -> bytes:
     Uses ONVIF GetSnapshot if available; then (INGEST_ENABLED, hub online) the last GOP
     of the ingest hub decoded locally; otherwise falls back to ffmpeg RTSP grab.
     """
+    if settings.CLUSTER_ENABLED:
+        started = time.monotonic()
+        hub_data = await _grab_from_hub(cam)
+        if hub_data:
+            stats_collector.record_snapshot_time("hub", time.monotonic() - started)
+            return hub_data
+        from app.services.cluster.runner import get_runner
+        runner = get_runner()
+        if runner is None or cam.id not in runner.held("ingest"):
+            raise SnapshotError("Кластерный поток камеры временно недоступен")
+
     # Try ONVIF first if enabled
     if cam.onvif_enabled and cam.onvif_snapshot_enabled:
         try:
+            started = time.monotonic()
             from app.services import onvif_client
             logger.info(f"[Snapshot] Cam {cam.id} ({cam.name or 'unnamed'}): попытка получения через ONVIF")
             snapshot_data = await onvif_client.get_snapshot(cam)
+            stats_collector.record_snapshot_time("onvif", time.monotonic() - started)
             logger.info(f"[Snapshot] Cam {cam.id}: успешно получен ONVIF снэпшот ({len(snapshot_data)} bytes)")
             return snapshot_data
         except Exception as exc:
             logger.warning(f"[Snapshot] Cam {cam.id}: ONVIF снэпшот не удалось получить ({exc}), переключение на ffmpeg")
 
     # Ingest hub: no new connection to the camera
-    if settings.INGEST_ENABLED:
+    if settings.INGEST_ENABLED and not settings.CLUSTER_ENABLED:
+        started = time.monotonic()
         hub_data = await _grab_from_hub(cam)
         if hub_data:
+            stats_collector.record_snapshot_time("hub", time.monotonic() - started)
             return hub_data
 
     # Fallback to ffmpeg RTSP grab
     logger.info(f"[Snapshot] Cam {cam.id} ({cam.name or 'unnamed'}): попытка получения через ffmpeg RTSP")
     t_rtsp = time.monotonic()
-    snapshot_data = await _grab_from_rtsp(cam)
+    try:
+        snapshot_data = await _grab_from_rtsp(cam)
+    except SnapshotError:
+        stats_collector.record_rtsp_failure()
+        raise
+    stats_collector.record_snapshot_time("rtsp", time.monotonic() - t_rtsp)
     logger.info("snapshot: cam %s source=rtsp first_byte_ms=%d", cam.id, (time.monotonic() - t_rtsp) * 1000)
     logger.info(f"[Snapshot] Cam {cam.id}: успешно получен ffmpeg снэпшот ({len(snapshot_data)} bytes)")
     return snapshot_data

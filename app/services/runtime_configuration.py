@@ -57,13 +57,28 @@ def _node_defaults() -> dict:
     return {key: data[key] for key in _NODE_FIELDS}
 
 
-async def initialize_runtime_configuration(db: AsyncSession) -> None:
-    """Seed missing values, apply persisted values, and register this node."""
-    system = await db.get(SystemSettings, 1)
+async def lock_system_settings(db: AsyncSession) -> SystemSettings:
+    system = await db.scalar(select(SystemSettings).where(SystemSettings.id == 1).with_for_update())
     if system is None:
         system = SystemSettings(id=1, revision=0, updated_at=int(time.time()))
         db.add(system)
         await db.flush()
+    return system
+
+
+def validate_runtime_settings(global_values: dict, node_values: dict):
+    settings_type = type(settings)
+    global_keys = global_fields()
+    candidate = settings.model_dump()
+    candidate.update({key: settings_type.model_fields[key].default for key in _NODE_FIELDS})
+    candidate.update({key: value for key, value in global_values.items() if key in global_keys})
+    candidate.update({key: value for key, value in node_values.items() if key in _NODE_FIELDS})
+    return settings_type(_env_file=None, **candidate)
+
+
+async def initialize_runtime_configuration(db: AsyncSession) -> None:
+    """Seed missing values, apply persisted values, and register this node."""
+    await lock_system_settings(db)
 
     global_rows = (await db.execute(select(GlobalSetting))).scalars().all()
     stored = {row.key: row.value for row in global_rows}
@@ -82,11 +97,6 @@ async def initialize_runtime_configuration(db: AsyncSession) -> None:
             db.add(GlobalSetting(key=key, value=value))
             stored[key] = value
 
-    applied_global = {
-        key: value for key, value in stored.items()
-        if key in settings.model_fields and key not in _BOOTSTRAP_FIELDS and key not in _NODE_FIELDS
-    }
-    applied_node = {}
     node_id = get_node_id()
     node = await db.get(Node, node_id)
     if node is None and not identity_registration_pending():
@@ -132,8 +142,7 @@ async def initialize_runtime_configuration(db: AsyncSession) -> None:
     node.address = str(applied_node.get("NODE_ADDRESS") or "").strip() or None
     node.version = APP_VERSION
 
-    candidate = {**settings.model_dump(), **applied_global, **applied_node}
-    validated = type(settings)(_env_file=None, **candidate)
+    validated = validate_runtime_settings(stored, applied_node)
     validated._node_capabilities = enabled_caps
     node.capabilities = local_capabilities(validated)
     await db.commit()

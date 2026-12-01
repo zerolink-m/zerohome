@@ -15,8 +15,10 @@ from app.core.errors import AppError, error_response
 from app.core.introspection import options_headers, options_info, route_info
 from app.core.rate_limit import check_global
 from app.core.response import CURSED_ENVELOPE_MARKER, CURSED_VERSION, respond, success
+from app.services import stats_collector
 
 log = logging.getLogger(__name__)
+_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
 
 class CursedMiddleware:
@@ -35,13 +37,16 @@ class CursedMiddleware:
         warnings_var.set(None)
         extra: dict[str, str] = {}
         state = {"started": False}
+        hls_active = False
 
         async def send_wrapper(message: Message) -> None:
+            nonlocal hls_active
             if message["type"] == "http.response.start":
                 state["started"] = True
                 headers = MutableHeaders(raw=message["headers"])
                 headers["cursed-version"] = CURSED_VERSION
-                headers["cursed-duration"] = f"{time.perf_counter() - started:.3f}"
+                elapsed = time.perf_counter() - started
+                headers["cursed-duration"] = f"{elapsed:.3f}"
                 headers["cursed-request-id"] = rid
                 status = message["status"]
                 no_body = scope["method"] == "HEAD" or status in (204, 304)
@@ -63,6 +68,14 @@ class CursedMiddleware:
                     if k not in headers:
                         headers[k] = v
                 route = scope.get("route")
+                path = getattr(route, "path", "unmatched")
+                method = scope["method"] if scope["method"] in _HTTP_METHODS else "OTHER"
+                stats_collector.record_request_time(f"{method} {path}", elapsed)
+                if status >= 400:
+                    stats_collector.record_error(f"HTTP {status}", status)
+                if status in (200, 206) and "/hls/" in path:
+                    stats_collector.record_stream_active("hls")
+                    hls_active = True
                 if route is not None and getattr(route, "deprecated", False):
                     headers["cursed-deprecation"] = "true"
             await send(message)
@@ -101,3 +114,6 @@ class CursedMiddleware:
             await respond(
                 codes.SERVER_ERROR, error={"error": "Internal server error"},
             )(scope, receive, send_wrapper)
+        finally:
+            if hls_active:
+                stats_collector.record_stream_inactive("hls")

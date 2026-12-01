@@ -101,7 +101,7 @@ async def try_acquire(db: AsyncSession, function: str, resource_id: int, node_id
             res = await db.execute(update(Assignment).where(
                 key, owner_cond, Assignment.generation == gen, Assignment.expires_at == exp,
             ).values(owner_node_id=node_id, generation=gen + 1, expires_at=new_expiry,
-                     updated_at=now, holder=holder))
+                     updated_at=now, holder=holder, motion_active=False))
             new_gen = gen + 1
         else:
             return None  # held by someone else
@@ -112,7 +112,7 @@ async def try_acquire(db: AsyncSession, function: str, resource_id: int, node_id
     return None
 
 
-async def renew(db: AsyncSession, lease: Lease, ttl: int, now: int) -> bool:
+async def renew(db: AsyncSession, lease: Lease, ttl: int, now: int, *, motion_active: bool | None = None) -> bool:
     """Extend a live lease. A token on ``lease`` must still be the row's holder."""
     conds = [
         Assignment.function == lease.function, Assignment.resource_id == lease.resource_id,
@@ -120,6 +120,8 @@ async def renew(db: AsyncSession, lease: Lease, ttl: int, now: int) -> bool:
         Assignment.expires_at > now,
     ]
     values: dict = dict(expires_at=now + ttl, updated_at=now)
+    if motion_active is not None:
+        values["motion_active"] = motion_active
     if lease.holder is not None:
         conds.append(Assignment.holder == lease.holder)
         values["holder"] = lease.holder
@@ -135,7 +137,7 @@ async def release(db: AsyncSession, lease: Lease) -> None:
     await db.execute(update(Assignment).where(
         Assignment.function == lease.function, Assignment.resource_id == lease.resource_id,
         Assignment.owner_node_id == lease.owner, Assignment.generation == lease.generation,
-    ).values(owner_node_id=None, expires_at=0, holder=None))
+    ).values(owner_node_id=None, expires_at=0, holder=None, motion_active=False))
     await db.commit()
 
 

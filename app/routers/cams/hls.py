@@ -134,7 +134,9 @@ async def get_ufanet_archive_resource(
     await HLS_ARCHIVE_BUDGET.charge(request, 1)
     await ufanet_media.check_camera(db, cam)
     try:
-        url, host = ufanet_media.open_resource(key, id, f'archive:{start}:{duration}')
+        url, host = ufanet_media.open_resource(
+            key, id, f'archive:{start}:{duration}', ttl=duration + 3600,
+        )
         data, content_type = await ufanet_media.fetch(url, host, 32 * 1024 * 1024)
     except AppError:
         raise

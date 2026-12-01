@@ -33,8 +33,10 @@ from app.services import frontend_version
 from app.services.cluster.identity import worker_enabled
 from app.services.runtime_configuration import (
     global_fields,
+    lock_system_settings,
     node_fields,
     public_setting_value,
+    validate_runtime_settings,
 )
 from app.version import APP_VERSION
 
@@ -63,12 +65,7 @@ def _system_setting(row: GlobalSetting) -> dict:
     return SettingOut(key=row.key, value=row.value).model_dump()
 
 
-async def _bump_revision(db: AsyncSession) -> int:
-    system = await db.scalar(select(SystemSettings).where(SystemSettings.id == 1).with_for_update())
-    if system is None:
-        system = SystemSettings(id=1, revision=0, updated_at=int(time.time()))
-        db.add(system)
-        await db.flush()
+def _bump_revision(system: SystemSettings) -> int:
     system.revision += 1
     system.updated_at = int(time.time())
     return system.revision
@@ -224,25 +221,31 @@ async def update_system_setting(
 ):
     if key not in global_fields():
         raise AppError(codes.OBJECT_NOT_FOUND, "Setting not found")
-    current = {
-        row.key: row.value
-        for row in (await db.execute(select(GlobalSetting))).scalars().all()
+    system = await lock_system_settings(db)
+    persisted = {
+        row.key: row
+        for row in (await db.scalars(select(GlobalSetting).with_for_update())).all()
     }
-    candidate = {**settings.model_dump(), **current, key: body.obj.value}
+    current = {name: row.value for name, row in persisted.items()}
+    current[key] = body.obj.value
+    by_node = {"": {}}
+    for node_setting in (await db.scalars(select(NodeSetting).with_for_update())).all():
+        by_node.setdefault(node_setting.node_id, {})[node_setting.key] = node_setting.value
     try:
-        validated = type(settings)(_env_file=None, **candidate)
+        for node_values in by_node.values():
+            validated = validate_runtime_settings(current, node_values)
     except (ValidationError, ValueError) as exc:
         raise AppError(codes.VALIDATION_ERROR, "Invalid setting value", fields={
             "value": field_error("does not match the setting type or constraints")
         }) from exc
 
-    row = await db.get(GlobalSetting, key)
+    row = persisted.get(key)
     if row is None:
         row = GlobalSetting(key=key, value=getattr(validated, key))
         db.add(row)
     else:
         row.value = getattr(validated, key)
-    revision = await _bump_revision(db)
+    revision = _bump_revision(system)
     await db.commit()
     return edited(
         "system_setting",
@@ -282,7 +285,8 @@ async def update_node(
     _: TokenPayload = Depends(require_access_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    node = await db.get(Node, node_id)
+    system = await lock_system_settings(db)
+    node = await db.get(Node, node_id, with_for_update=True)
     if node is None:
         raise AppError(codes.OBJECT_NOT_FOUND, "Node not found")
 
@@ -293,15 +297,21 @@ async def update_node(
         raise AppError(codes.UNKNOWN_FIELD, "Unknown or non-node setting", fields={
             "settings": field_error("contains unknown or non-node keys", value=unknown)
         })
-    rows = (await db.execute(select(NodeSetting).where(NodeSetting.node_id == node_id))).scalars().all()
+    rows = (await db.scalars(
+        select(NodeSetting).where(NodeSetting.node_id == node_id).with_for_update()
+    )).all()
     current = {row.key: row.value for row in rows}
-    candidate = {**settings.model_dump(), **current, **setting_values}
+    global_values = {
+        row.key: row.value for row in (await db.scalars(select(GlobalSetting).with_for_update())).all()
+    }
     try:
-        validated = type(settings)(_env_file=None, **candidate)
+        validated = validate_runtime_settings(global_values, {**current, **setting_values})
     except (ValidationError, ValueError) as exc:
         raise AppError(codes.VALIDATION_ERROR, "Invalid node configuration") from exc
 
-    caps = (await db.execute(select(NodeCapability).where(NodeCapability.node_id == node_id))).scalars().all()
+    caps = (await db.scalars(
+        select(NodeCapability).where(NodeCapability.node_id == node_id).with_for_update()
+    )).all()
     cap_map = {row.capability: row for row in caps}
     bad_caps = sorted(set(capability_values) - set(cap_map))
     if bad_caps:
@@ -329,7 +339,7 @@ async def update_node(
                 raise AppError(codes.VALIDATION_ERROR, f"Invalid capability capacity: {name}")
             row.capacity = capacity
 
-    revision = await _bump_revision(db)
+    revision = _bump_revision(system)
     await db.commit()
     await db.refresh(node)
     return edited(

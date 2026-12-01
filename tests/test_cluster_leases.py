@@ -65,6 +65,18 @@ async def test_old_generation_same_node_cannot_renew(sessionmaker_):
         assert await leases.renew(db, old, TTL, 201) is False
 
 
+async def test_motion_status_is_cleared_on_takeover_and_rejects_stale_owner(sessionmaker_):
+    old = await acq(sessionmaker_, "a", 100, fn="motion")
+    async with sessionmaker_() as db:
+        assert await leases.renew(db, old, TTL, 110, motion_active=True)
+        assert (await leases.list_assignments(db))[0].motion_active
+    await acq(sessionmaker_, "b", 200, fn="motion")
+    async with sessionmaker_() as db:
+        assert not await leases.renew(db, old, TTL, 201, motion_active=True)
+        row, = await leases.list_assignments(db)
+        assert row.owner_node_id == "b" and not row.motion_active
+
+
 async def test_release_keeps_generation(sessionmaker_):
     lease = await acq(sessionmaker_, "a", 100)
     async with sessionmaker_() as db:
@@ -146,11 +158,12 @@ def test_migration_chain():
         ("48400_local_connections", "48300_connection_revision"),
         ("48500_motion_cooldown", "48400_local_connections"),
         ("48600_ufanet_camera_protocol", "48500_motion_cooldown"),
+        ("48700_cluster_motion_control", "48600_ufanet_camera_protocol"),
     ):
         current = script.get_revision(revision)
         assert current.down_revision == previous
         assert len(current.revision) <= 32
-    assert script.get_heads() == ["48600_ufanet_camera_protocol"]
+    assert script.get_heads() == ["48700_cluster_motion_control"]
 
 
 def _settings(**kw):

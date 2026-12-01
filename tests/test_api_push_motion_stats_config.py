@@ -138,7 +138,94 @@ async def test_motion_control(client, setup, monkeypatch, sessionmaker_):
     assert (await client.post(f"/v1/cams/{cam}/motion/stop", headers=bearer(await tok(other)))).json()["code"] == "189"
 
 
+async def test_cluster_motion_control_changes_shared_desired_state(client, setup, monkeypatch, sessionmaker_):
+    from unittest.mock import AsyncMock, Mock
+
+    from app.core.config import settings
+    from app.models.cams import Cam
+    from app.models.node import Assignment
+    from app.models.user import User
+    from app.routers import motion
+
+    owner, _, _, cam = setup
+    monkeypatch.setattr(settings, "CLUSTER_ENABLED", True)
+    start, stop, reconcile = AsyncMock(), AsyncMock(), Mock()
+    monkeypatch.setattr(motion.motion_detection, "start_motion_detection", start)
+    monkeypatch.setattr(motion.motion_detection, "stop_motion_detection", stop)
+    monkeypatch.setattr(motion, "request_reconcile", reconcile)
+    async with sessionmaker_() as db:
+        (await db.get(User, owner)).motion_detection_allowed = 1
+        db.add(Assignment(
+            function="motion", resource_id=cam, owner_node_id="remote", motion_active=True,
+            expires_at=int(time.time()) + 60,
+        ))
+        await db.commit()
+    h = bearer(await tok(owner))
+    prefs = {"data": {"push_settings": {"motion_detection_enabled": 1}}}
+    assert (await client.patch(f"/v1/cams/{cam}/push-settings", headers=h, json=prefs)).status_code == 200
+    path = f"/v1/cams/{cam}/motion"
+    initial = await client.get(f"{path}/status", headers=h)
+    assert initial.json()["data"]["motion"]["is_active"] is True
+    assert (await client.post(f"{path}/stop", headers=h)).json()["data"]["motion"]["stopped"]
+    async with sessionmaker_() as db:
+        assert (await db.get(Cam, cam)).motion_paused
+    assert (await client.post(f"{path}/start", headers=h)).json()["data"]["motion"]["started"]
+    async with sessionmaker_() as db:
+        assert not (await db.get(Cam, cam)).motion_paused
+    assert reconcile.call_count == 2
+    start.assert_not_awaited()
+    stop.assert_not_awaited()
+
+
+async def test_owner_permission_and_delete_run_camera_hooks_after_commit(
+    client, setup, monkeypatch, sessionmaker_,
+):
+    from unittest.mock import AsyncMock
+
+    from app.models.cams import Cam
+    from app.services import camera_deletion, motion_detection
+
+    owner, _, admin, cam = setup
+    h = bearer(await tok(admin, "admin"))
+    start = AsyncMock()
+    monkeypatch.setattr(motion_detection, "start_motion_detection", start)
+    body = {"data": {"user": {"motion_detection_allowed": 1}}}
+    assert (await client.patch(f"/v1/users/{owner}", headers=h, json=body)).status_code == 200
+    start.assert_awaited_once_with(cam)
+
+    async def verify_committed(cam_id):
+        async with sessionmaker_() as db:
+            assert await db.get(Cam, cam_id) is None
+
+    cleanup = AsyncMock(side_effect=verify_committed)
+    monkeypatch.setattr(camera_deletion, "cleanup_camera", cleanup)
+    assert (await client.delete(f"/v1/users/{owner}", headers=h)).status_code == 200
+    cleanup.assert_awaited_once_with(cam)
+
+
 # ---------------- stats ----------------
+async def test_real_request_errors_and_recent_old_sessions_appear_in_stats(client, setup, sessionmaker_):
+    from sqlalchemy import update
+
+    from app.models.session import Session
+    from app.services import stats_collector
+
+    owner, _, admin, _ = setup
+    owner_headers = bearer(await tok(owner))
+    admin_headers = bearer(await tok(admin, "admin"))
+    async with sessionmaker_() as db:
+        await db.execute(update(Session).where(Session.uid == owner).values(updated_at=1))
+        await db.commit()
+    before = stats_collector.get_error_stats()["http_4xx"]
+    assert (await client.get("/v1/cams/987654", headers=owner_headers)).status_code == 404
+    errors = await client.get("/v1/stats/errors", headers=admin_headers)
+    assert errors.json()["data"]["errors"]["http_4xx"] == before + 1
+    users = await client.get("/v1/stats/users", headers=admin_headers)
+    assert users.json()["data"]["users"]["active_sessions"] == 2
+    endpoints = (await client.get("/v1/stats/performance", headers=admin_headers)).json()
+    assert any("/cams/{" in route for route in endpoints["data"]["performance"]["endpoints"])
+
+
 async def test_stats_admin_only_and_shape(client, setup, monkeypatch):
     from app.services import stats_collector
     owner, _, admin, _ = setup

@@ -57,6 +57,7 @@ class ObjectTracker:
         self.iou_threshold = iou_threshold
         self.next_id = 0
         self.tracked_objects: Dict[int, TrackedObject] = {}
+        self._visible_ids: set[int] = set()
 
     def update(
         self,
@@ -89,7 +90,7 @@ class ObjectTracker:
 
             # Find best matching existing track
             for obj_id, tracked in self.tracked_objects.items():
-                if tracked.object_type != obj_type:
+                if obj_id in matched_tracks or tracked.object_type != obj_type:
                     continue
 
                 iou = self._calculate_iou(bbox, tracked.get_latest_bbox())
@@ -118,14 +119,17 @@ class ObjectTracker:
                 matched_tracks.add(self.next_id)
                 self.next_id += 1
 
-        return list(self.tracked_objects.values())
+        self._visible_ids = matched_tracks
+        return [track for obj_id, track in self.tracked_objects.items() if obj_id in matched_tracks]
 
     def get_moving_objects(self, min_tracking_time: float = 0.5, now: float | None = None) -> list[TrackedObject]:
         """Get objects that are moving and tracked for minimum time."""
         current_time = time.time() if now is None else now
         moving = []
 
-        for tracked in self.tracked_objects.values():
+        for obj_id, tracked in self.tracked_objects.items():
+            if obj_id not in self._visible_ids:
+                continue
             # Check if tracked long enough
             tracking_duration = current_time - tracked.first_seen
             if tracking_duration < min_tracking_time:

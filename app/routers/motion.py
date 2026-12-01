@@ -4,10 +4,11 @@ import time
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import FileResponse, Response
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.codes import FILE_STORAGE_ERROR, FORBIDDEN_RESOURCE, OBJECT_NOT_FOUND
+from app.core.config import settings
 from app.core.errors import AppError
 from app.core.introspection import supports
 from app.core.response import deleted, listing, single
@@ -18,9 +19,12 @@ from app.deps.auth import require_access
 from app.deps.list_query import ListQuery, list_query
 from app.models.cams import Cam
 from app.models.motion_event import MotionEvent
+from app.models.node import Assignment
 from app.schemas.motion import MotionEventResponse
 from app.services import motion_detection
 from app.services import storage as storage_layer
+from app.services.cluster.runner import request_reconcile
+from app.services.motion_detection.manager import eligible_preferences
 
 router = APIRouter(prefix="/v1", tags=["motion"])
 
@@ -59,6 +63,24 @@ async def _check_cam_access(db: AsyncSession, cam_id: int, user_id: int, is_admi
             raise AppError(FORBIDDEN_RESOURCE, "Нет доступа к этой камере")
 
     return cam
+
+
+async def _motion_active(db: AsyncSession, cam_id: int) -> bool:
+    if not settings.CLUSTER_ENABLED:
+        return motion_detection.is_motion_detection_active(cam_id)
+    active = await db.scalar(select(Assignment.motion_active).where(
+        Assignment.function == "motion",
+        Assignment.resource_id == cam_id,
+        Assignment.owner_node_id.is_not(None),
+        Assignment.expires_at > int(time.time()),
+    ))
+    return bool(active)
+
+
+async def _request_motion(db: AsyncSession, cam_id: int, paused: bool) -> None:
+    await db.execute(update(Cam).where(Cam.id == cam_id).values(motion_paused=paused))
+    await db.commit()
+    request_reconcile()
 
 
 @router.get(
@@ -195,7 +217,7 @@ async def get_motion_detection_status(
     """Get motion detection status for a camera."""
     await _check_cam_access(db, cam_id, payload.uid, payload.role == "admin")
 
-    is_active = motion_detection.is_motion_detection_active(cam_id)
+    is_active = await _motion_active(db, cam_id)
 
     return single("motion", {
         "cam_id": cam_id,
@@ -226,12 +248,20 @@ async def start_motion_detection_endpoint(
     if not owner or owner.motion_detection_allowed != 1:
         raise AppError(FORBIDDEN_RESOURCE, "Motion detection не разрешен для этого пользователя")
 
-    success = await motion_detection.start_motion_detection(cam_id)
+    if settings.CLUSTER_ENABLED:
+        success = (
+            settings.MOTION_DETECTION_ENABLED and cam.enabled == 1 and cam.connection_resource_id is None
+            and await db.scalar(eligible_preferences().where(Cam.id == cam_id).limit(1)) is not None
+        )
+        if success:
+            await _request_motion(db, cam_id, paused=False)
+    else:
+        success = await motion_detection.start_motion_detection(cam_id)
 
     return single("motion", {
         "cam_id": cam_id,
         "started": success,
-        "is_active": motion_detection.is_motion_detection_active(cam_id),
+        "is_active": await _motion_active(db, cam_id),
     })
 
 
@@ -252,10 +282,14 @@ async def stop_motion_detection_endpoint(
     if payload.role != "admin" and cam.ownuser != payload.uid:
         raise AppError(FORBIDDEN_RESOURCE, "Только владелец может управлять motion detection")
 
-    success = await motion_detection.stop_motion_detection(cam_id)
+    if settings.CLUSTER_ENABLED:
+        await _request_motion(db, cam_id, paused=True)
+        success = True
+    else:
+        success = await motion_detection.stop_motion_detection(cam_id)
 
     return single("motion", {
         "cam_id": cam_id,
         "stopped": success,
-        "is_active": motion_detection.is_motion_detection_active(cam_id),
+        "is_active": await _motion_active(db, cam_id),
     })

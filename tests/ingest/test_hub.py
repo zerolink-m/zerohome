@@ -1,7 +1,8 @@
 import asyncio
 import time
+import pytest
 
-from app.services.fmp4 import Fmp4Splitter, fragment_starts_with_non_sync
+from app.services.fmp4 import MAX_FRAGMENT_BYTES, Fmp4Splitter, FragmentTooLarge, fragment_starts_with_non_sync
 from app.services.ingest.hub import STATE_ONLINE, IngestHub
 from tests.fmp4_builder import fragment, init_segment, seq_of
 
@@ -27,6 +28,14 @@ def test_splitter_reassembles_arbitrary_chunks():
         frags += sp.feed(data[i:i + 7])
     assert sp.init_segment == init_segment()
     assert [seq_of(f) for f in frags] == [0, 1, 2, 3]
+
+
+def test_splitter_rejects_an_oversized_fragment_without_publishing_a_partial_box():
+    splitter = Fmp4Splitter()
+    data = fragment(1, size=MAX_FRAGMENT_BYTES + 1024)
+    assert splitter.feed(init_segment() + data[:MAX_FRAGMENT_BYTES]) == []
+    with pytest.raises(FragmentTooLarge):
+        splitter.feed(data[MAX_FRAGMENT_BYTES:])
 
 
 async def test_new_subscriber_gets_init_and_last_gop_immediately():

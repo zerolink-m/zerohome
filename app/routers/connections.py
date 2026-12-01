@@ -231,8 +231,8 @@ def _apply_patch(conn: Connection, fields: dict, payload: TokenPayload) -> tuple
         setattr(conn, key, value)
     if changed:
         conn.updated_at = int(time.time())
-        conn.sync_revision += 1
-        if should_resync or conn.provider == "ufanet-smart-home":
+        if should_resync:
+            conn.sync_revision += 1
             conn.status = "unknown"
             conn.last_checked_at = None
             conn.last_synced_at = None
@@ -455,10 +455,9 @@ async def patch_connections_bulk(
         try:
             conn = await _get_visible_connection(cid, payload, db, for_update=True)
             fields = item.obj.model_dump(exclude_unset=True)
-            changed, resync, old_meta = _apply_patch(conn, fields, payload)
-            if changed and conn.provider == "ufanet-smart-home":
+            _, resync, old_meta = _apply_patch(conn, fields, payload)
+            if resync and conn.provider == "ufanet-smart-home":
                 await _delete_connection_devices(conn, db)
-                resync = True
         except AppError as exc:
             if not body.partial_allowed:
                 await db.rollback()
@@ -496,9 +495,8 @@ async def patch_connection(
     conn = await _get_visible_connection(connection_id, payload, db, for_update=True)
     fields = body.obj.model_dump(exclude_unset=True)
     changed, should_resync, old_meta = _apply_patch(conn, fields, payload)
-    if changed and conn.provider == "ufanet-smart-home":
+    if should_resync and conn.provider == "ufanet-smart-home":
         await _delete_connection_devices(conn, db)
-        should_resync = True
     await db.commit()
 
     tuya_events.request_refresh()

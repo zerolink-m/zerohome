@@ -51,7 +51,8 @@ def eligible_preferences():
 
 async def _preferences(db: AsyncSession, cam_id: int) -> tuple[Cam | None, list[PushSettings]]:
     cam = await db.get(Cam, cam_id)
-    if cam is None or cam.enabled != 1 or cam.connection_resource_id is not None:
+    if (cam is None or cam.enabled != 1 or cam.connection_resource_id is not None
+            or (settings.CLUSTER_ENABLED and cam.motion_paused)):
         return None, []
     owner = await db.get(User, cam.ownuser)
     if owner is None or owner.motion_detection_allowed != 1:

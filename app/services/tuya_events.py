@@ -6,7 +6,7 @@ Tuya app, schedules) instead of the 5-minute polling lag; polling stays on
 as a safety net for when the subscription drops, reconnects, or misses a
 message during a restart.
 
-One `TuyaPulsarConsumer` is started per enabled Tuya `Connection`. The topic
+One `TuyaPulsarConsumer` is started per set of Pulsar credentials. The topic
 is per developer-account, so all devices of one account arrive on one stream.
 Consumers whose region is not Pulsar-capable (`us-e`, `eu-w`, `sg` — the
 `TuyaPulsarConsumer` only knows `cn/us/eu/in`) are skipped;
@@ -45,9 +45,9 @@ _PULSAR_REGIONS = frozenset({"cn", "us", "eu", "in"})
 _task: asyncio.Task | None = None
 _wake = asyncio.Event()
 _RECONCILE_SECONDS = 10
-# connection_id → running consumer task, so we can restart/stop individually.
-_consumers: dict[int, asyncio.Task] = {}
-_consumer_configs: dict[int, tuple[str, str, str]] = {}
+# Credentials → one consumer and the connections whose device events it handles.
+_consumers: dict[tuple[str, str, str], asyncio.Task] = {}
+_consumer_connections: dict[tuple[str, str, str], tuple[int, ...]] = {}
 
 
 def _pulsar_region(endpoint: str) -> str | None:
@@ -173,14 +173,15 @@ async def _apply_dp_report(conn_id: int, dev_id: str, status: list[dict],
             )
 
 
-def _make_handler(conn_id: int, config: tuple[str, str, str]):
+def _make_handler(config: tuple[str, str, str]):
     async def _handler(event: dict[str, Any]) -> None:
         dev_id = event.get("devId")
         if not isinstance(dev_id, str) or not dev_id:
             return
         status = event.get("status")
         if isinstance(status, list):
-            await _apply_dp_report(conn_id, dev_id, status, config)
+            for conn_id in _consumer_connections.get(config, ()):
+                await _apply_dp_report(conn_id, dev_id, status, config)
             return
         # Business lifecycle events (online/offline/nameUpdate/...) — just log
         # for now; polling still catches state, and inventory is refreshed by
@@ -188,20 +189,20 @@ def _make_handler(conn_id: int, config: tuple[str, str, str]):
         biz = event.get("bizCode")
         if biz:
             logger.info(
-                "pulsar biz event connection_id=%s dev=%s bizCode=%s",
-                conn_id, dev_id, biz,
+                "pulsar biz event dev=%s bizCode=%s", dev_id, biz,
             )
     return _handler
 
 
-async def _run_consumer(conn_id: int, access_id: str, access_secret: str, region: str) -> None:
-    """Run one connection's consumer until cancelled, reconnecting on failure."""
+async def _run_consumer(config: tuple[str, str, str]) -> None:
+    """Run one account's consumer until cancelled, reconnecting on failure."""
     # Imported here so the module (and the whole app) still loads when
     # pulsar-client / pycryptodome aren't installed — only starting a consumer
     # requires them.
     from app.services.tuya import TuyaPulsarConsumer
 
-    handler = _make_handler(conn_id, (access_id, access_secret, region))
+    access_id, access_secret, region = config
+    handler = _make_handler(config)
     while True:
         consumer = None
         try:
@@ -210,7 +211,7 @@ async def _run_consumer(conn_id: int, access_id: str, access_secret: str, region
                 access_secret=access_secret,
                 region=region,  # type: ignore[arg-type]
             )
-            logger.info("pulsar consumer starting for connection_id=%s region=%s", conn_id, region)
+            logger.info("pulsar consumer starting for region=%s", region)
             await consumer.run(handler)  # blocks until stop()/error
             await asyncio.sleep(30)
         except asyncio.CancelledError:
@@ -218,9 +219,7 @@ async def _run_consumer(conn_id: int, access_id: str, access_secret: str, region
                 await consumer.stop()
             raise
         except Exception:
-            logger.exception(
-                "pulsar consumer for connection_id=%s crashed; retrying in 30s", conn_id
-            )
+            logger.exception("pulsar consumer for region=%s crashed; retrying in 30s", region)
             await asyncio.sleep(30)
 
 
@@ -232,18 +231,23 @@ async def _reconcile_consumers() -> None:
             ))
         ).scalars().all()
 
-    desired = {conn.id: config for conn in conns if (config := _consumer_config(conn)) is not None}
-    for conn_id, task in list(_consumers.items()):
-        if task.done() or _consumer_configs.get(conn_id) != desired.get(conn_id):
+    desired: dict[tuple[str, str, str], list[int]] = {}
+    for conn in conns:
+        config = _consumer_config(conn)
+        if config is not None:
+            desired.setdefault(config, []).append(conn.id)
+    _consumer_connections.clear()
+    _consumer_connections.update({config: tuple(ids) for config, ids in desired.items()})
+
+    for config, task in list(_consumers.items()):
+        if task.done() or config not in desired:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            _consumers.pop(conn_id, None)
-            _consumer_configs.pop(conn_id, None)
+            _consumers.pop(config, None)
 
-    for conn_id, config in desired.items():
-        if conn_id not in _consumers:
-            _consumers[conn_id] = asyncio.create_task(_run_consumer(conn_id, *config))
-            _consumer_configs[conn_id] = config
+    for config in desired:
+        if config not in _consumers:
+            _consumers[config] = asyncio.create_task(_run_consumer(config))
 
 
 async def _supervise() -> None:
@@ -279,7 +283,7 @@ async def stop_all() -> None:
     global _task
     tasks = list(_consumers.values())
     _consumers.clear()
-    _consumer_configs.clear()
+    _consumer_connections.clear()
     if _task is not None and not _task.done():
         tasks.append(_task)
     _task = None

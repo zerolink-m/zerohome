@@ -80,18 +80,28 @@ if [[ "$migrate_role" == 0 ]]; then
     # immediately: start that node first.
     printf '%s\n' 'Not the migration node (ZEROHOME_MIGRATE=0): waiting until the migration lock is free, then updating only this app container.'
     "${compose[@]}" run --rm --no-deps -e ZEROHOME_MIGRATE_WAIT=1 migrate
+    "${compose[@]}" run --rm -T --no-deps --pull never app alembic current --check-heads
     "${compose[@]}" stop -t 60 app
     "${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 180 app
     printf 'Deployment healthy: %s\n' "$ZEROHOME_IMAGE"
     exit 0
 fi
 
+was_running=false
+if [[ "$external" == 0 && -n "$container" ]]; then
+    was_running="$(docker inspect --format '{{.State.Running}}' "$container")"
+fi
 "${compose[@]}" stop -t 60 app
 trap 'printf "%s\n" "Deployment failed. App may be stopped; inspect logs and schema before manual recovery. No automatic schema rollback." >&2' ERR
 if [[ "$external" == 1 ]]; then
     printf '%s\n' 'External database: refusing automatic backup. This script will not run mysqldump and will not start a database container. Back up the external database yourself; schema migration still runs under the MySQL lock.'
 else
-    bash "$ROOT/deploy/backup.sh" "$BACKUPS" "${compose[@]}"
+    if ! bash "$ROOT/deploy/backup.sh" "$BACKUPS" "${compose[@]}"; then
+        if [[ "$was_running" == true ]]; then
+            docker start "$container"
+        fi
+        exit 1
+    fi
 fi
 "${compose[@]}" run --rm --no-deps migrate
 "${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 180 app

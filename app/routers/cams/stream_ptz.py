@@ -21,7 +21,7 @@ from app.deps.request_body import SingleBody
 from app.models.cams import Cam
 from app.schemas.cams import CamOnvifPatch
 from app.schemas.ptz import PTZCommandIn, PTZPositionOut
-from app.services import onvif_client, snapshot, stream_manager, ufanet_live, ufanet_media
+from app.services import onvif_client, snapshot, stats_collector, stream_manager, ufanet_live, ufanet_media
 
 from app.routers.cams._common import _get_cam_for_access, router, single_body_for_route
 
@@ -38,9 +38,11 @@ class _LiveStreamResponse(StreamingResponse):
         self._cam_id, self._session, self._queue = cam_id, session, queue
 
     async def __call__(self, scope, receive, send):
+        stats_collector.record_stream_active("legacy")
         try:
             await super().__call__(scope, receive, send)
         finally:
+            stats_collector.record_stream_inactive("legacy")
             # Also detach when response startup fails before its iterator runs.
             await asyncio.shield(stream_manager.detach(self._cam_id, self._session, self._queue))
 

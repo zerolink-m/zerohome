@@ -405,7 +405,8 @@ def test_control_defaults_to_no_migrations_on_external_db(tmp_path, command):
         for call in calls if call["args"][0] == "compose"
     )
     assert [args for args in commands if args[0] == "run"] == [
-        ["run", "--rm", "--no-deps", "-e", "ZEROHOME_MIGRATE_WAIT=1", "migrate"]
+        ["run", "--rm", "--no-deps", "-e", "ZEROHOME_MIGRATE_WAIT=1", "migrate"],
+        ["run", "--rm", "-T", "--no-deps", "--pull", "never", "app", "alembic", "current", "--check-heads"],
     ]
     assert not any(args[0] == "exec" for args in commands)
 
@@ -514,9 +515,19 @@ def test_update_follower_waits_and_does_not_migrate(tmp_path):
     assert not any("mysqldump" in text or command[0] == "exec" for command, text in zip(commands, flat))
     assert not any(command[0] == "up" and command[-1] == "db" for command in commands)
     runs = [command for command in commands if command[0] == "run"]
-    assert len(runs) == 1
+    assert len(runs) == 2
     assert "ZEROHOME_MIGRATE_WAIT=1" in runs[0]
+    assert runs[1][-4:] == ["app", "alembic", "current", "--check-heads"]
     stop = next(i for i, command in enumerate(commands) if command[0] == "stop")
-    assert commands.index(runs[0]) < stop
+    assert commands.index(runs[0]) < commands.index(runs[1]) < stop
     app_up = next(i for i, command in enumerate(commands) if command[0] == "up" and command[-1] == "app")
     assert stop < app_up
+
+
+def test_follower_keeps_old_container_when_schema_check_fails(tmp_path):
+    result, _, commands = _run_update(tmp_path, {
+        "ZEROHOME_EXTERNAL_DB": "1", "ZEROHOME_MIGRATE": "0", "TEST_MODE": "schema-mismatch",
+    })
+    assert result.returncode != 0
+    assert commands[-1][-4:] == ["app", "alembic", "current", "--check-heads"]
+    assert not any(command[0] in ("stop", "up") for command in commands)

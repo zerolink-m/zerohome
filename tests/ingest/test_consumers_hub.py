@@ -153,6 +153,27 @@ async def test_live_snapshot_prefers_hub_over_rtsp_and_keeps_onvif_first(env, mo
     assert len(runs(env.args_log)) == before
 
 
+async def test_cluster_snapshot_uses_hub_and_never_opens_camera_on_viewer_node(env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.services import onvif_client
+    from app.services.cluster import runner
+
+    monkeypatch.setattr(settings, "CLUSTER_ENABLED", True)
+    monkeypatch.setattr(runner, "get_runner", lambda: None)
+    hub = AsyncMock(side_effect=[b"hub-frame", None])
+    direct, onvif = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(snapshot, "_grab_from_hub", hub)
+    monkeypatch.setattr(snapshot, "_grab_from_rtsp", direct)
+    monkeypatch.setattr(onvif_client, "get_snapshot", onvif)
+    cam = make_cam(onvif_enabled=1, onvif_snapshot_enabled=1)
+    assert await snapshot.get_live_snapshot(cam) == b"hub-frame"
+    with pytest.raises(snapshot.SnapshotError):
+        await snapshot.get_live_snapshot(cam)
+    direct.assert_not_awaited()
+    onvif.assert_not_awaited()
+
+
 @pytest.mark.parametrize("why", ["disabled", "not_running", "hub_offline", "decode_empty", "decode_crash", "timeout"])
 async def test_snapshot_falls_back_to_rtsp(env, monkeypatch, caplog, why):
     caplog.set_level(logging.INFO)

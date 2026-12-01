@@ -8,7 +8,6 @@ from app.core.codes import (
     FORBIDDEN_RESOURCE, IMPORTED_CAMERA_DELETE_VIA_CONNECTION, IMPORTED_CAMERA_READ_ONLY,
     OBJECT_NOT_FOUND, VALIDATION_ERROR,
 )
-from app.core.config import settings
 from app.core.errors import AppError
 from app.core.introspection import supports
 from app.core.rate_limit import rate_limit
@@ -21,10 +20,8 @@ from app.deps.ids import parse_ids
 from app.deps.list_query import ListQuery, list_query
 from app.deps.request_body import BulkBody, SingleBody, bulk_body
 from app.models.cams import Cam
-from app.models.invitation import Invitation
-from app.models.sharing import Sharing
 from app.schemas.cams import CamCreate, CamPatch
-from app.services import hls_manager, motion_lifecycle, notify_queue, onvif_client, stream_manager
+from app.services import camera_deletion, hls_manager, motion_lifecycle, notify_queue, onvif_client, stream_manager
 from app.services.ingest import lifecycle as ingest
 
 from app.routers.cams._common import (
@@ -122,20 +119,6 @@ async def _after_patch(cam: Cam, control_touched: bool, source_changed: bool, fi
         await hls_manager.stop(cam.id)
     await ingest.on_cam_saved(cam, fields)
     await motion_lifecycle.on_cam_saved(cam, fields)
-
-
-async def _delete_cam(cam: Cam, db: AsyncSession) -> None:
-    await stream_manager.stop(cam.id)
-    if settings.HLS_ENABLED:
-        await hls_manager.stop(cam.id)
-    onvif_client.invalidate(cam.id)
-    await db.execute(
-        Invitation.__table__.delete().where(Invitation.device_type == "cams", Invitation.device_id == cam.id)
-    )
-    await db.execute(
-        Sharing.__table__.delete().where(Sharing.device_type == "cams", Sharing.device_id == cam.id)
-    )
-    await db.delete(cam)
 
 
 async def _visible_by_ids(ids: list[int], payload: TokenPayload, db: AsyncSession) -> dict[int, Cam]:
@@ -296,11 +279,10 @@ async def delete_cams_bulk(
     _bulk_reject(failures, partial_allowed)
 
     for cam in work:
-        await _delete_cam(cam, db)
+        await camera_deletion.delete_camera(cam, db)
     await db.commit()
     for cam in work:
-        await ingest.on_cam_deleted(cam.id)
-        await motion_lifecycle.on_cam_deleted(cam.id)
+        await camera_deletion.cleanup_camera(cam.id)
     return bulk("cams", [{"id": c.id} for c in work], _failed(failures), op="delete", partial=partial_allowed,
                 all_failed_code=failures[0][1] if failures else VALIDATION_ERROR)
 
@@ -361,10 +343,9 @@ async def delete_cam(
         raise AppError(FORBIDDEN_RESOURCE, "Удаление камеры доступно только владельцу или admin")
     _ensure_imported_cam_not_deleted(cam)
 
-    await _delete_cam(cam, db)
+    await camera_deletion.delete_camera(cam, db)
     await db.commit()
-    await ingest.on_cam_deleted(id)
-    await motion_lifecycle.on_cam_deleted(id)
+    await camera_deletion.cleanup_camera(id)
     return deleted("cam", {"id": id})
 
 

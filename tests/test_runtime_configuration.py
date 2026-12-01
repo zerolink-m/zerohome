@@ -15,6 +15,16 @@ from app.services.cluster import identity
 from app.version import APP_VERSION
 
 
+def test_mysql_url_round_trips_password_and_ipv6():
+    from sqlalchemy.engine import make_url
+
+    password = r"p a+s%\word@"
+    config = Settings(_env_file=None, DB_PASSWORD=password, DB_HOST="[::1]")
+    rendered = config.database_url.render_as_string(hide_password=False)
+    assert make_url(rendered).password == password
+    assert make_url(rendered).host == "::1"
+
+
 def test_runtime_environment_is_limited_to_database_bootstrap(monkeypatch):
     # The suite-wide credentials are an explicit bootstrap fixture. This test
     # starts without that one-time import to prove ordinary env secrets are ignored.
@@ -137,6 +147,8 @@ async def test_runtime_configuration_seeds_then_applies_database_values(tmp_path
         setting = await db.get(GlobalSetting, "SESSION_CLEANUP_ENABLED")
         assert setting.value is True
         setting.value = False
+        (await db.get(GlobalSetting, "CLUSTER_ENABLED")).value = True
+        (await db.get(NodeSetting, (node.node_id, "HLS_TEMP_DIR"))).value = "/tmp/zerocams/hls"
         node_setting = await db.get(NodeSetting, (node.node_id, "NODE_ADDRESS"))
         node_setting.value = "node.example:4700"
         capability = await db.get(NodeCapability, (node.node_id, "healthcheck"))
@@ -148,6 +160,7 @@ async def test_runtime_configuration_seeds_then_applies_database_values(tmp_path
         node = (await db.execute(select(Node))).scalar_one()
         assert runtime.settings.SESSION_CLEANUP_ENABLED is False
         assert runtime.settings.NODE_ADDRESS == "node.example:4700"
+        assert runtime.settings.hls_temp_path == f"/tmp/zerocams/hls/nodes/{identity.safe_node_dir_name(node.node_id)}"
         assert node.capabilities["healthcheck"] is False
         assert await db.get(SystemSettings, 1) is not None
 

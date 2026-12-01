@@ -10,7 +10,8 @@ from pathlib import Path
 from app.core.config import settings
 from app.models.cams import Cam
 from app.services import ufanet_live
-from app.services.fmp4 import Fmp4Splitter
+from app.services.fmp4 import Fmp4Splitter, FragmentTooLarge, MUX_FRAGMENT_SIZE
+from app.services import stats_collector
 from app.services.ingest import ownership
 from app.services.rtsp_url import build_rtsp_url as _build_rtsp_url
 from app.services.rtsp_url import mask_credentials
@@ -116,18 +117,25 @@ async def _stderr_loop(session: _StreamSession) -> None:
 
 async def _reader_loop(cam_id: int, session: _StreamSession) -> None:
     proc = session.process
-    stall = {"hub": settings.INGEST_TRANSCODE_STALL_SECONDS, "ufanet": 30}.get(session.source)
+    stall = settings.INGEST_TRANSCODE_STALL_SECONDS if session.source == "hub" else 30
     try:
         while True:
             try:
                 chunk = await asyncio.wait_for(proc.stdout.read(_READ_CHUNK_SIZE), timeout=stall)
             except asyncio.TimeoutError:
                 session.end_reason = session.end_reason or "transcoder stalled"
+                if session.source == "direct":
+                    stats_collector.record_rtsp_failure()
                 logger.warning("stream: cam %s transcoder produced no output for %gs, killing", cam_id, stall)
                 break
             if not chunk:
+                if session.source == "direct":
+                    stats_collector.record_rtsp_failure()
                 break
             session.broadcast(chunk)
+    except FragmentTooLarge as exc:
+        session.end_reason = str(exc)
+        logger.warning("stream: cam %s: %s", cam_id, exc)
     finally:
         session.ended = True
         session.init_ready.set()
@@ -141,11 +149,9 @@ async def _reader_loop(cam_id: int, session: _StreamSession) -> None:
 
 
 async def _kill_session(session: _StreamSession) -> None:
-    """Ends the process of a session (idempotent). Direct sessions: plain SIGTERM as
-    before. Hub sessions: the transcoder is ours by registry+start time+env tag, so it
-    goes through ownership.kill_tree_safely (SIGTERM, wait, SIGKILL of its group)."""
+    """End and reap a session's child. Hub workers use registry-checked group cleanup."""
     proc = session.process
-    if session.relay is not None:
+    if session.source != "hub":
         try:
             if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
@@ -155,13 +161,11 @@ async def _kill_session(session: _StreamSession) -> None:
                 except asyncio.TimeoutError:
                     with contextlib.suppress(ProcessLookupError):
                         proc.kill()
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
         finally:
-            await session.relay.close()
-        return
-    if session.source != "hub":
-        with contextlib.suppress(ProcessLookupError):
-            if proc.returncode is None:
-                proc.terminate()
+            if session.relay is not None:
+                await session.relay.close()
         return
     try:
         if session.feeder_task is not None and session.feeder_task is not asyncio.current_task():
@@ -258,6 +262,7 @@ async def _spawn(cam: Cam, *, relay: ufanet_live.Relay | None = None) -> _Stream
         "-b:a", "64k",
         "-f", "mp4",
         "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-frag_size", str(MUX_FRAGMENT_SIZE),
         "pipe:1",
     ]
 
@@ -340,6 +345,7 @@ def _transcoder_args() -> list[str]:
         "-c:a", "copy",
         "-f", "mp4",
         "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-frag_size", str(MUX_FRAGMENT_SIZE),
         "pipe:1",
     ]
 

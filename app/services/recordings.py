@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 
 from app.core.codes import BAD_REQUEST, OBJECT_NOT_FOUND, RECORDING_NOT_CONFIGURED
 from app.core.errors import AppError
@@ -54,16 +55,8 @@ def _local_dir(cam: Cam) -> str:
     return path
 
 
-def list_recordings(
-    cam: Cam,
-    offset: int,
-    limit: int,
-    from_ts: int | None,
-    to_ts: int | None,
-) -> tuple[list[dict], int]:
+def iter_recordings(cam: Cam, from_ts: int | None, to_ts: int | None) -> Iterator[dict]:
     base_dir = _local_dir(cam)
-
-    items: list[dict] = []
 
     with os.scandir(base_dir) as entries:
         for entry in entries:
@@ -75,7 +68,10 @@ def list_recordings(
             if fmt is None:
                 continue
 
-            stat_result = entry.stat(follow_symlinks=False)
+            try:
+                stat_result = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
             started_at = int(stat_result.st_mtime)
 
             if from_ts is not None and started_at < from_ts:
@@ -83,21 +79,13 @@ def list_recordings(
             if to_ts is not None and started_at > to_ts:
                 continue
 
-            items.append(
-                {
-                    "id": entry.name,
-                    "filename": entry.name,
-                    "format": fmt,
-                    "started_at": started_at,
-                    "size_bytes": stat_result.st_size,
-                }
-            )
-
-    items.sort(key=lambda item: item["started_at"], reverse=True)
-
-    total = len(items)
-    page = items[offset : offset + limit]
-    return page, total
+            yield {
+                "id": entry.name,
+                "filename": entry.name,
+                "format": fmt,
+                "started_at": started_at,
+                "size_bytes": stat_result.st_size,
+            }
 
 
 def get_recording(cam: Cam, recording_id: str) -> dict:

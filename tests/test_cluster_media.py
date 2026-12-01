@@ -465,7 +465,7 @@ async def test_feed_remote_fans_out_like_a_local_feed():
     assert replay[0] == init_segment() and seq_of(replay[-1]) == 4
 
 
-async def test_remote_pull_follows_viewers_and_grace(sessionmaker_):
+async def test_remote_pull_follows_viewers_and_grace(sessionmaker_, monkeypatch):
     port = free_port()
     owner = IngestHub()
     local = IngestHub()
@@ -493,6 +493,19 @@ async def test_remote_pull_follows_viewers_and_grace(sessionmaker_):
         assert server.connection_count == 1
         assert bridge._client.connection_count == 1
         assert owner.subscriber_count(1) == 1 and owner.subscriber_count(2) == 1
+        resolve = bridge._resolve
+        failed_once = asyncio.Event()
+
+        async def resolve_with_transient_failure(cam_id):
+            if cam_id == 1 and not failed_once.is_set():
+                failed_once.set()
+                raise OSError("temporary database failure")
+            return await resolve(cam_id)
+
+        monkeypatch.setattr(bridge, "_resolve", resolve_with_transient_failure)
+        await asyncio.wait_for(failed_once.wait(), 2)
+        owner.get(1).feed(fragment(3))
+        assert seq_of((await take(sub1, 1))[0]) == 3
         sub1.close()
         sub2.close()
         for _ in range(80):

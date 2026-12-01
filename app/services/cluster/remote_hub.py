@@ -184,9 +184,19 @@ class RemoteHub:
         client = self._ensure_client()
         try:
             while self._interested(cam_id):
-                target = await self._resolve(cam_id)
+                try:
+                    target = await self._resolve(cam_id)
+                except Exception:
+                    logger.warning("cluster media: cannot resolve cam %s owner", cam_id, exc_info=True)
+                    await asyncio.sleep(min(1.0, self._watch))
+                    continue
                 known = self._generation.get(cam_id)
                 if target is None:
+                    if known is not None:
+                        self._generation.pop(cam_id, None)
+                        self._remote.discard(cam_id)
+                        self._reset(cam_id, "lease-unavailable")
+                        await client.unsubscribe(cam_id)
                     await asyncio.sleep(min(0.5, self._watch))
                     continue
                 if target != known:
@@ -209,13 +219,17 @@ class RemoteHub:
                     if not self._interested(cam_id) or self._generation.get(cam_id) != target:
                         break
                     await asyncio.sleep(0.05)
-            await client.unsubscribe(cam_id)
-        except asyncio.CancelledError:
-            raise
         finally:
+            was_remote = cam_id in self._remote
             self._remote.discard(cam_id)
             self._generation.pop(cam_id, None)
-            self._tasks.pop(cam_id, None)
+            try:
+                await client.unsubscribe(cam_id)
+            finally:
+                if was_remote and not self._holds(cam_id):
+                    self._reset(cam_id, "remote-ended")
+                if self._tasks.get(cam_id) is asyncio.current_task():
+                    self._tasks.pop(cam_id, None)
 
     async def _resolve(self, cam_id: int) -> tuple[str, int, str] | None:
         """(owner node id, generation, address) of the live ingest owner, or None."""

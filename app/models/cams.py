@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from sqlalchemy import BigInteger, ForeignKey, Integer, JSON, SmallInteger, String, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, ForeignKey, Integer, JSON, SmallInteger, String, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -40,6 +40,7 @@ class Cam(Base):
     )
     record_type: Mapped[str | None] = mapped_column(String(255), nullable=True)
     record_meta: Mapped[dict | None] = mapped_column("record_metadata", JSON, nullable=True)
+    motion_paused: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     onvif_enabled: Mapped[int] = mapped_column(
         SmallInteger, nullable=False, default=0, server_default="0"
     )

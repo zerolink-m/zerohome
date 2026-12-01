@@ -19,9 +19,11 @@ def _check_value(name: str, value: str) -> str:
 
 
 def compose_env_quote(value: str) -> str:
-    """Single-quote Compose env values so $, #, spaces and quotes stay literal."""
+    """Encode a literal Compose dotenv value, including interpolation syntax."""
     _check_value("environment value", value)
-    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    if "\\" not in value:
+        return "'" + value.replace("'", "\\'") + "'"
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$") + '"'
 
 
 def render_configs(

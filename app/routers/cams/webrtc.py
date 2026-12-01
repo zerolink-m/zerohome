@@ -8,7 +8,7 @@ from app.core.config import settings
 from app.core.rate_limit import PointBudget
 from app.db.session import get_db
 from app.core.errors import AppError
-from app.services import ufanet_live, webrtc_manager
+from app.services import stats_collector, ufanet_live, webrtc_manager
 from app.services.cluster.identity import worker_enabled
 
 from app.routers.cams._common import _get_cam_for_access, router
@@ -95,6 +95,7 @@ async def webrtc_stream(
     print(f"[WebRTC] Session ID: {session_id}")
 
     relay = None
+    stats_collector.record_stream_active("webrtc")
     try:
         # Create WebRTC peer connection
         print(f"[WebRTC] Creating peer connection...")
@@ -177,6 +178,7 @@ async def webrtc_stream(
             import traceback
             traceback.print_exc()
     finally:
+        stats_collector.record_stream_inactive("webrtc")
         print(f"[WebRTC] Closing session {session_id}")
         try:
             await webrtc_manager.close_session(session_id)

@@ -20,6 +20,7 @@ from app.models.motion_event import MotionEvent
 from app.models.user import User
 from app.models.session import Session as UserSession
 from app.models.sharing import Sharing
+from app.services.session_activity import IDLE_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -46,11 +47,11 @@ class ErrorStats:
 _stream_stats = StreamStats()
 _error_stats = ErrorStats()
 _request_times: Dict[str, List[float]] = defaultdict(list)
-_snapshot_times: Dict[str, List[float]] = defaultdict(lambda: {"onvif": [], "rtsp": []})
+_snapshot_times: dict[str, list[float]] = {"onvif": [], "rtsp": [], "hub": []}
 _start_time = time.time()
 
 
-def record_stream_active(stream_type: str, cam_id: int) -> None:
+def record_stream_active(stream_type: str) -> None:
     """Record active stream session"""
     if stream_type == "hls":
         _stream_stats.active_hls += 1
@@ -61,7 +62,7 @@ def record_stream_active(stream_type: str, cam_id: int) -> None:
     _stream_stats.total_clients += 1
 
 
-def record_stream_inactive(stream_type: str, cam_id: int) -> None:
+def record_stream_inactive(stream_type: str) -> None:
     """Record stream session end"""
     if stream_type == "hls" and _stream_stats.active_hls > 0:
         _stream_stats.active_hls -= 1
@@ -103,8 +104,8 @@ def record_request_time(endpoint: str, duration: float) -> None:
 
 
 def record_snapshot_time(method: str, duration: float) -> None:
-    """Record snapshot generation time (onvif or rtsp)"""
-    times = _snapshot_times["global"][method]
+    """Record the time to obtain a live snapshot from its source."""
+    times = _snapshot_times[method]
     times.append(duration)
     if len(times) > 1000:
         times.pop(0)
@@ -180,8 +181,7 @@ def get_performance_stats() -> dict:
             }
 
     snapshot_stats = {}
-    for method in ["onvif", "rtsp"]:
-        times = _snapshot_times["global"][method]
+    for method, times in _snapshot_times.items():
         if times:
             snapshot_stats[method] = {
                 "count": len(times),
@@ -334,11 +334,11 @@ async def get_user_stats(db: AsyncSession) -> dict:
     """Get user statistics"""
     total_users = await db.scalar(select(func.count(User.id)))
 
-    # Active sessions (sessions updated in last 30 days)
+    # Use the same activity window as session authentication.
     now = int(time.time())
-    cutoff = now - (30 * 24 * 3600)  # 30 days
+    cutoff = now - IDLE_SECONDS
     active_sessions = await db.scalar(
-        select(func.count(UserSession.id)).where(UserSession.updated_at > cutoff)
+        select(func.count(UserSession.id)).where(UserSession.last_seen > cutoff)
     )
 
     # Active shares

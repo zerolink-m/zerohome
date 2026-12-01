@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.core.config import settings
@@ -27,6 +29,8 @@ async def select_cams() -> list[tuple[int, str]]:
         .where(Cam.enabled == 1, Cam.connection_resource_id.is_(None), owner.motion_detection_allowed == 1)
         .distinct()
     )
+    if settings.CLUSTER_ENABLED:
+        stmt = stmt.where(Cam.motion_paused.is_(False))
     async with AsyncSessionLocal() as db:
         return [(cam_id, name) for cam_id, name in (await db.execute(stmt)).all()]
 
@@ -52,6 +56,25 @@ async def on_cam_saved(cam: Cam, fields: set[str]) -> None:
 async def on_cam_deleted(cam_id: int) -> None:
     if not settings.CLUSTER_ENABLED:
         await motion_detection.stop_motion_detection(cam_id)
+
+
+async def on_owner_permission_changed(db: AsyncSession, owner_id: int) -> None:
+    if settings.CLUSTER_ENABLED:
+        from app.services.cluster.runner import request_reconcile
+        request_reconcile()
+        return
+    if not worker_enabled(settings, "motion"):
+        return
+    cameras = (await db.execute(
+        select(Cam.id, User.motion_detection_allowed).join(User, User.id == Cam.ownuser)
+        .where(Cam.ownuser == owner_id)
+    )).all()
+    await db.rollback()  # No pending writes. Release the read transaction before worker calls.
+    for cam_id, allowed in cameras:
+        if allowed == 1:
+            await on_preferences_changed(cam_id)
+        else:
+            await motion_detection.stop_motion_detection(cam_id)
 
 
 async def start_all_enabled() -> None:

@@ -50,6 +50,7 @@ async def lifespan(app: FastAPI):
     # storage backend, or cluster lease is initialized.
     async with AsyncSessionLocal() as db:
         await initialize_runtime_configuration(db)
+    setup_logging()
     # STORAGE_BACKEND=s3 with empty settings raises here. No silent fallback to local.
     get_storage()
     start_cleanup_task()

@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 
 from app.core.config import settings
+from app.services.fmp4 import FragmentTooLarge, MUX_FRAGMENT_SIZE
 from app.services.ingest import ownership
 from app.services.ingest.config import IngestConfig
 from app.services.ingest.hub import STATE_CONNECTING, STATE_OFFLINE, IngestHub
@@ -227,6 +228,7 @@ class IngestSupervisor:
             "-c:a", "aac", "-ar", "48000", "-ac", "1", "-b:a", "64k",
             "-f", "mp4",
             "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-frag_size", str(MUX_FRAGMENT_SIZE),
             "pipe:1",
         ]
 
@@ -301,6 +303,13 @@ class IngestSupervisor:
             monitor = asyncio.create_task(self._monitor(worker, started))
             tasks = [reader, stderr_task, monitor]
             done, _ = await asyncio.wait({reader, monitor}, return_when=asyncio.FIRST_COMPLETED)
+            if reader in done:
+                try:
+                    reader.result()
+                except FragmentTooLarge as exc:
+                    hub.last_error = str(exc)
+                    logger.warning("ingest: cam %s: %s", cam_id, exc)
+                    return "oversized_fragment"
             if monitor in done and not monitor.cancelled():
                 return monitor.result()
             # stdout closed: the process ended (or closed its output)
@@ -349,10 +358,7 @@ class IngestSupervisor:
             chunk = await proc.stdout.read(_READ_CHUNK_SIZE)
             if not chunk:
                 return
-            try:
-                hub.feed(chunk)
-            except Exception:
-                logger.exception("ingest: hub.feed failed for cam %s", hub.cam_id)
+            hub.feed(chunk)
 
     async def _read_stderr(self, worker: _Worker, proc: asyncio.subprocess.Process) -> None:
         while True:

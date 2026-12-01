@@ -27,7 +27,7 @@ from app.models.sharing import Sharing
 from app.models.switch import Switch
 from app.models.user import User
 from app.schemas.user import UserCreate, UserOut, UserPatch
-from app.services import stream_manager
+from app.services import camera_deletion, motion_lifecycle
 
 router = APIRouter(prefix="/v1/users", tags=["users"])
 
@@ -154,19 +154,10 @@ async def _apply_patch(db: AsyncSession, user: User, body: UserPatch, payload: T
     return changed
 
 
-async def _delete_user_cascade(db: AsyncSession, id: int, user: User) -> None:
+async def _delete_user_cascade(db: AsyncSession, id: int, user: User) -> list[int]:
     owned_cams = (await db.execute(select(Cam).where(Cam.ownuser == id))).scalars().all()
     for cam in owned_cams:
-        await stream_manager.stop(cam.id)
-        await db.execute(
-            Invitation.__table__.delete().where(
-                Invitation.device_type == "cams", Invitation.device_id == cam.id
-            )
-        )
-        await db.execute(
-            Sharing.__table__.delete().where(Sharing.device_type == "cams", Sharing.device_id == cam.id)
-        )
-        await db.delete(cam)
+        await camera_deletion.delete_camera(cam, db)
 
     owned_switches = (await db.execute(select(Switch).where(Switch.ownuser == id))).scalars().all()
     for switch in owned_switches:
@@ -194,6 +185,7 @@ async def _delete_user_cascade(db: AsyncSession, id: int, user: User) -> None:
 
     await db.delete(user)
     await db.flush()
+    return [cam.id for cam in owned_cams]
 
 
 # --- CRUD ----------------------------------------------------------------------
@@ -285,6 +277,7 @@ async def patch_users_bulk(
 
     succeeded: list[dict] = []
     failed: list[dict] = []
+    permission_changes: set[int] = set()
     for i, item in zip(id_list, req.items):
         if item.error is not None:
             failed.append(failed_item(i, item.error))
@@ -292,17 +285,27 @@ async def patch_users_bulk(
         try:
             _check_user_access(payload, i)
             user = await _get_user(db, i)
+            before = user.motion_detection_allowed
             await _apply_patch(db, user, item.obj, payload)
-            succeeded.append(_to_out(user))
+            out = _to_out(user)
             if partial:
                 await db.commit()
+            succeeded.append(out)
         except AppError as e:
             await db.rollback()
             if not partial:
                 raise
             failed.append(failed_item(i, e))
+            continue
+        if before != out["motion_detection_allowed"]:
+            if partial:
+                await motion_lifecycle.on_owner_permission_changed(db, i)
+            else:
+                permission_changes.add(i)
     if not partial or succeeded:
         await db.commit()
+    for user_id in permission_changes:
+        await motion_lifecycle.on_owner_permission_changed(db, user_id)
     return bulk("users", succeeded, failed, op="edit", partial=partial)
 
 
@@ -317,20 +320,29 @@ async def delete_users_bulk(
     id_list = parse_ids(ids, MAX_BULK)
     succeeded: list[dict] = []
     failed: list[dict] = []
+    deleted_cameras: list[int] = []
     for i in id_list:
         try:
             user = await _get_user(db, i)
-            await _delete_user_cascade(db, i, user)
-            succeeded.append({"id": i})
+            camera_ids = await _delete_user_cascade(db, i, user)
             if partial_allowed:
                 await db.commit()
+            succeeded.append({"id": i})
         except AppError as e:
             await db.rollback()
             if not partial_allowed:
                 raise
             failed.append(failed_item(i, e))
+            continue
+        if partial_allowed:
+            for cam_id in camera_ids:
+                await camera_deletion.cleanup_camera(cam_id)
+        else:
+            deleted_cameras.extend(camera_ids)
     if not partial_allowed or succeeded:
         await db.commit()
+    for cam_id in deleted_cameras:
+        await camera_deletion.cleanup_camera(cam_id)
     return bulk("users", succeeded, failed, op="delete", partial=partial_allowed)
 
 
@@ -354,9 +366,12 @@ async def patch_user(
 ):
     _check_user_access(payload, id)
     user = await _get_user(db, id)
+    before = user.motion_detection_allowed
     changed = await _apply_patch(db, user, req.obj, payload)
     out = _to_out(user)
     await db.commit()
+    if before != out["motion_detection_allowed"]:
+        await motion_lifecycle.on_owner_permission_changed(db, id)
     return edited("user", out, changed=changed)
 
 
@@ -368,6 +383,8 @@ async def delete_user(
     db: AsyncSession = Depends(get_db),
 ):
     user = await _get_user(db, id)
-    await _delete_user_cascade(db, id, user)
+    camera_ids = await _delete_user_cascade(db, id, user)
     await db.commit()
+    for cam_id in camera_ids:
+        await camera_deletion.cleanup_camera(cam_id)
     return deleted("user", {"id": id})

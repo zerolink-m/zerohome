@@ -15,6 +15,7 @@ from app.core.codes import (
 from app.core.config import settings
 from app.core.errors import AppError
 from app.models.cams import Cam
+from app.services import stats_collector
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,7 @@ def _mark_auth_denied(cam_id: int) -> None:
 
 def _translate(cam_id: int | None, exc: Exception) -> AppError:
     """Map an ONVIF/transport exception to an AppError (never leaks URLs or credentials)."""
+    stats_collector.record_onvif_failure()
     if _is_auth_error(exc):
         if cam_id is not None:
             _mark_auth_denied(cam_id)
@@ -115,6 +117,7 @@ async def _with_timeout(coro, cam_id: int | None = None):
     except AppError:
         raise
     except asyncio.TimeoutError as exc:
+        stats_collector.record_onvif_failure()
         raise _CameraTimeout(ONVIF_CAMERA_TIMEOUT, "Камера не отвечает (ONVIF)") from exc
     except Exception as exc:
         raise _translate(cam_id, exc) from exc
@@ -303,6 +306,7 @@ async def get_snapshot(cam: Cam) -> bytes:
             response = await client.get(uri)
         # the digest 401 challenge is handled by httpx; only the final response counts
         if response.status_code in (401, 403):
+            stats_collector.record_onvif_failure()
             _mark_auth_denied(cam.id)
             raise _auth_denied_error()
         response.raise_for_status()
@@ -310,6 +314,7 @@ async def get_snapshot(cam: Cam) -> bytes:
     except AppError:
         raise
     except Exception as exc:
+        stats_collector.record_onvif_failure()
         logger.error(f"[ONVIF] Cam {cam.id}: ошибка HTTP запроса snapshot: {type(exc).__name__}")
         raise AppError(EXTERNAL_API_UNAVAILABLE, f"Ошибка получения snapshot ({type(exc).__name__})") from exc
     logger.debug(f"[ONVIF] Cam {cam.id}: получен snapshot через HTTP ({len(snapshot_data)} bytes, status={response.status_code})")

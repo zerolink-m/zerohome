@@ -598,6 +598,10 @@ async def set_switch_state(
     db: AsyncSession = Depends(get_db),
 ):
     switch = await _get_switch_for_access(id, ctx, db)
+    if switch.control_proto == "tuya_cloud" and switch.connection_id is not None:
+        connection = await db.get(Connection, switch.connection_id, with_for_update=True)
+        if connection is None or connection.enabled != 1:
+            raise AppError(OBJECT_NOT_FOUND, "Подключение устройства отключено")
     if switch.control_proto == "ufanet-smart-home":
         raise AppError(VALIDATION_ERROR, "СКУД не поддерживает изменение состояния")
     new_state = body.obj.state

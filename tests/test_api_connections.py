@@ -184,6 +184,13 @@ async def test_ufanet_edit_replaces_devices_and_revokes_access(client, users, se
     # old grants before synchronously importing the new account's catalog.
     no_op = await client.patch(f'/v1/connections/{cid}', headers=headers, json=body(meta=meta))
     assert no_op.status_code == 200 and not imported
+    renamed = await client.patch(f'/v1/connections/{cid}', headers=headers, json=body(name="new label"))
+    assert renamed.status_code == 200 and not imported
+    async with sessionmaker_() as db:
+        assert await db.get(Cam, camera_id)
+        assert await db.get(Switch, switch_id)
+        assert len((await db.scalars(select(Invitation))).all()) == 2
+        assert len((await db.scalars(select(Sharing))).all()) == 2
     changed = await client.patch(f'/v1/connections/{cid}', headers=headers,
         json=body(meta={'contract': 'new', 'password': 'new-password'}))
     assert changed.status_code == 200, changed.text

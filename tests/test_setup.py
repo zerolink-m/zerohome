@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -28,7 +30,17 @@ def test_external_config_quotes_compose_metacharacters_without_echoing(tmp_path)
               "DB_USER": "zero", "DB_PASSWORD": "p$ass#word'with\\quote"}
     deployment, app = setup_config.render_configs("external", values)
     assert "DB_HOST='db.example'" in deployment
-    assert "DB_PASSWORD='p$ass#word\\'with\\\\quote'" in app
+    for name, contents in [("deployment.conf", deployment), ("app.conf", app)]:
+        (tmp_path / name).write_text(contents)
+    compose = tmp_path / "compose.yaml"
+    compose.write_text("services:\n  app:\n    image: scratch\n")
+    env = {key: value for key, value in os.environ.items() if key != "DB_PASSWORD"}
+    for name in ("deployment.conf", "app.conf"):
+        result = subprocess.run(
+            ["docker", "compose", "--env-file", name, "-f", str(compose), "config", "--environment"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, check=True,
+        )
+        assert f'DB_PASSWORD={values["DB_PASSWORD"]}' in result.stdout.splitlines()
     assert "MYSQL_ROOT_PASSWORD" not in deployment
 
 

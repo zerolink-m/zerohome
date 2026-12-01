@@ -64,6 +64,7 @@ class ClusterFunction:
     scope: str = "camera"  # "camera" (resource_id = cam id) or "global" (resource_id 0)
     # payload -> comparable; when it changes for a held camera, local work is restarted.
     fingerprint: Callable[[Any], Any] | None = None
+    active: Callable[[int], bool] | None = None
 
 
 @dataclass
@@ -128,7 +129,7 @@ def default_functions() -> list[ClusterFunction]:
         ClusterFunction("ingest", ingest_lifecycle.select_targets, ingest_start, ingest_stop,
                         prepare=ingest_lifecycle.prepare),
         ClusterFunction("motion", motion_select, motion_start, motion_detection.stop_motion_detection,
-                        fingerprint=lambda payload: payload),
+                        fingerprint=lambda payload: payload, active=motion_detection.is_motion_detection_active),
         _global_function("healthcheck", healthcheck.start, healthcheck.stop),
         _global_function("switch_sync", switch_sync.start, switch_sync.stop),
         _global_function("connection_sync", connection_sync.start, connection_sync.stop),
@@ -439,8 +440,9 @@ class ClusterRunner:
             lease = h.lease
             try:
                 # `now` is read inside the session, when the UPDATE actually runs.
+                active = f.active(rid) if f.active is not None else None
                 ok = await self._db(lambda db, lease=lease: leases.renew(
-                    db, lease, self._ttl, self._now()))
+                    db, lease, self._ttl, self._now(), motion_active=active))
             except asyncio.CancelledError:
                 raise
             except Exception:

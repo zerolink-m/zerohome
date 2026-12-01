@@ -47,7 +47,7 @@ class _MemoryDB:
                                                          capability="motion", supported=True,
                                                          enabled=True, capacity=1)}
 
-    async def get(self, model, key):
+    async def get(self, model, key, *, with_for_update=False):
         if model is SystemSettings:
             return self.system
         if model is Node:
@@ -73,6 +73,9 @@ class _MemoryDB:
 
     async def scalar(self, _statement):
         return self.system
+
+    async def scalars(self, statement):
+        return (await self.execute(statement)).scalars()
 
     def add(self, row):
         if isinstance(row, GlobalSetting):
@@ -183,3 +186,31 @@ async def test_node_runtime_get_and_patch_use_cursedapi_envelope(runtime_client)
     buckets = rate_limit_module._buckets
     assert buckets["nodes_read:127.0.0.1"].capacity == 60
     assert buckets["nodes_write:127.0.0.1"].capacity == 30
+
+
+async def test_runtime_changes_are_validated_against_both_persisted_scopes(runtime_client, monkeypatch):
+    from app.core.config import settings
+
+    client, db = runtime_client
+    monkeypatch.setattr(settings, "CLUSTER_ENABLED", False)
+    monkeypatch.setattr(settings, "CLUSTER_SECRET", "")
+    headers = {"x-test-role": "admin"}
+    node_path = "/v1/nodes/api-test-node"
+    cluster_path = "/v1/system-settings/CLUSTER_ENABLED"
+
+    def node_body(**values):
+        return {"data": {"node": {"settings": values}}}
+
+    assert (await client.patch(node_path, headers=headers,
+                               json=node_body(CLUSTER_MEDIA_PORT=0))).status_code == 422
+    assert (await client.patch(node_path, headers=headers,
+                               json=node_body(CLUSTER_MEDIA_HOST="0.0.0.0"))).status_code == 200
+    enable = {"data": {"setting": {"value": True}}}
+    assert (await client.patch(cluster_path, headers=headers, json=enable)).status_code == 422
+
+    assert (await client.patch(node_path, headers=headers,
+                               json=node_body(CLUSTER_MEDIA_HOST="127.0.0.1"))).status_code == 200
+    assert (await client.patch(cluster_path, headers=headers, json=enable)).status_code == 200
+    assert (await client.patch(node_path, headers=headers,
+                               json=node_body(CLUSTER_MEDIA_HOST="0.0.0.0"))).status_code == 422
+    assert db.node_settings["CLUSTER_MEDIA_HOST"].value == "127.0.0.1"

@@ -1,3 +1,6 @@
+import asyncio
+import heapq
+from operator import itemgetter
 import time
 
 from fastapi import Depends, Query, Request
@@ -70,27 +73,30 @@ def _match(item: dict, cond) -> bool:
     return v not in s  # exclude
 
 
-def _filter(items: list[dict], q: ListQuery) -> list[dict]:
-    """Apply v1.2 simple-search conditions, which are always combined with AND."""
-    if not q.conditions:
-        return items
-    out = []
-    for it in items:
-        if all(_match(it, condition) for condition in q.conditions):
-            out.append(it)
-    return out
+def _recording_page(cam, q: ListQuery, from_ts, to_ts, default_direction: str) -> tuple[list[dict], int]:
+    total = 0
 
+    def matching():
+        nonlocal total
+        for item in recordings.iter_recordings(cam, from_ts, to_ts):
+            if all(_match(item, condition) for condition in q.conditions):
+                total += 1
+                yield item
 
-def _sort(items: list[dict], q: ListQuery, default_direction: str = "desc") -> list[dict]:
-    if not q.sort_by:  # default: newest first (historical behaviour)
-        return sorted(items, key=lambda i: i["started_at"], reverse=default_direction == "desc")
-    items = list(items)
+    end = q.offset + q.limit
+    if not q.sort_by:
+        pick = heapq.nlargest if default_direction == "desc" else heapq.nsmallest
+        items = pick(end, matching(), key=itemgetter("started_at"))
+        return items[q.offset:end], total
+
+    # Keep newest-first ordering for ties on the requested sort keys.
+    items = sorted(matching(), key=itemgetter("started_at"), reverse=True)
     # stable multi-key sort: apply the least significant key first
     for idx in range(len(q.sort_by) - 1, -1, -1):
         name = q.sort_by[idx]
         direction = q.order[idx] if len(q.order) > 1 else q.order[0]
         items.sort(key=lambda i, n=name: i[n], reverse=direction == "desc")
-    return items
+    return items[q.offset:end], total
 
 
 def _int_query(name: str, raw: str | None) -> int | None:
@@ -191,16 +197,14 @@ async def list_cam_recordings(
     _require_local_recordings(cam)
     from_ts, to_ts = _int_query("from", from_), _int_query("to", to)
 
-    all_items, _ = recordings.list_recordings(cam, 0, 10**9, from_ts, to_ts)
     default_direction = q.order[0] if request.query_params.get("order") else "desc"
-    matched = _sort(_filter(all_items, q), q, default_direction)
-    page = matched[q.offset: q.offset + q.limit]
-    settings = q.settings(len(matched))
+    page, total = await asyncio.to_thread(_recording_page, cam, q, from_ts, to_ts, default_direction)
+    settings = q.settings(total)
     if not q.sort_by:
         settings["order"] = default_direction
     return listing(
         "recordings", [RecordingOut(**item).model_dump() for item in page],
-        settings=settings, total=len(matched),
+        settings=settings, total=total,
     )
 
 

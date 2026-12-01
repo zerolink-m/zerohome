@@ -28,8 +28,10 @@ import hmac
 import ipaddress
 import struct
 
+from app.services.fmp4 import MAX_FRAGMENT_BYTES
+
 PROTO_VERSION = 1
-MAX_FRAME_BODY = 8 * 1024 * 1024  # type + channel + payload
+MAX_FRAME_BODY = MAX_FRAGMENT_BYTES + 3  # type + channel + payload
 CHANNEL_BUFFER_BYTES = 8 * 1024 * 1024
 NONCE_LEN = 32
 

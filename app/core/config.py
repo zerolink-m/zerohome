@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from pathlib import Path
 import os
-from urllib.parse import quote_plus, urlsplit
+from urllib.parse import urlsplit
+
+from sqlalchemy.engine import URL
 
 from pydantic import AliasChoices, Field, PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+DEFAULT_HLS_TEMP_DIR = "/tmp/zerocams/hls"
 
 
 class Settings(BaseSettings):
@@ -113,7 +116,7 @@ class Settings(BaseSettings):
 
     # --- HLS streaming ---
     HLS_ENABLED: bool = False
-    HLS_TEMP_DIR: str = "/tmp/zerocams/hls"
+    HLS_TEMP_DIR: str = ""
     HLS_SEGMENT_DURATION: int = 2
     HLS_PLAYLIST_SIZE: int = 10
     HLS_CLEANUP_INTERVAL: int = 60
@@ -149,7 +152,7 @@ class Settings(BaseSettings):
     # Plain TCP fMP4 between nodes (stage 3). TLS is not enabled: an empty secret
     # listens and dials on loopback only. See app/services/cluster/media_transport.py.
     CLUSTER_MEDIA_HOST: str = "127.0.0.1"
-    CLUSTER_MEDIA_PORT: int = 4700
+    CLUSTER_MEDIA_PORT: int = Field(default=4700, ge=1, le=65535)
     CLUSTER_SECRET: str = Field(default="", repr=False)  # media handshake HMAC; does not encrypt
     CLUSTER_MEDIA_UNSUBSCRIBE_GRACE_SECONDS: float = 10.0
     # Close a media connection when nothing (including PING/PONG) arrives for this long.
@@ -214,8 +217,6 @@ class Settings(BaseSettings):
             media_host = (self.CLUSTER_MEDIA_HOST or "").strip()
             if not media_host:
                 raise ValueError("CLUSTER_MEDIA_HOST must be set when CLUSTER_ENABLED=true")
-            if self.CLUSTER_MEDIA_PORT < 1 or self.CLUSTER_MEDIA_PORT > 65535:
-                raise ValueError("CLUSTER_MEDIA_PORT must be between 1 and 65535")
             if self.CLUSTER_MEDIA_UNSUBSCRIBE_GRACE_SECONDS < 0:
                 raise ValueError("CLUSTER_MEDIA_UNSUBSCRIBE_GRACE_SECONDS must be >= 0")
             from app.services.cluster.media_protocol import is_loopback_host
@@ -252,11 +253,12 @@ class Settings(BaseSettings):
         return self
 
     @property
-    def database_url(self) -> str:
+    def database_url(self) -> URL:
         """Single source of the async MySQL URL (asyncmy driver)."""
-        return (
-            f"mysql+asyncmy://{quote_plus(self.DB_USER)}:{quote_plus(self.DB_PASSWORD)}"
-            f"@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}?charset=utf8mb4"
+        return URL.create(
+            "mysql+asyncmy", username=self.DB_USER, password=self.DB_PASSWORD,
+            host=self.DB_HOST.removeprefix("[").removesuffix("]"),
+            port=self.DB_PORT, database=self.DB_NAME, query={"charset": "utf8mb4"},
         )
 
     def _node_scoped(self, base: Path) -> Path:
@@ -286,10 +288,10 @@ class Settings(BaseSettings):
     @property
     def hls_temp_path(self) -> str:
         """HLS temp directory; per node in cluster mode unless HLS_TEMP_DIR is set explicitly."""
-        base = Path(self.HLS_TEMP_DIR)
-        if "HLS_TEMP_DIR" not in self.model_fields_set:
-            base = self._node_scoped(base)
-        return str(base)
+        if self.HLS_TEMP_DIR and self.HLS_TEMP_DIR != DEFAULT_HLS_TEMP_DIR:
+            return self.HLS_TEMP_DIR
+        # Older installations seeded the default path as a persisted value.
+        return str(self._node_scoped(Path(DEFAULT_HLS_TEMP_DIR)))
 
     @property
     def motion_files_path(self) -> str:

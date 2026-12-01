@@ -138,11 +138,11 @@ def seal_resource(cam_id, url, host, scope):
     return _cipher().encrypt(payload).decode()
 
 
-def open_resource(token, cam_id, scope):
+def open_resource(token, cam_id, scope, *, ttl=3600):
     if len(token) > 8192:
         raise ValueError('Invalid resource')
     try:
-        payload = json.loads(_cipher().decrypt(token.encode(), ttl=3600))
+        payload = json.loads(_cipher().decrypt(token.encode(), ttl=ttl))
         saved_id, url, host, saved_scope = payload
         if saved_id != cam_id or saved_scope != scope:
             raise ValueError('Invalid resource')

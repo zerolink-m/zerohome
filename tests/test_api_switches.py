@@ -168,6 +168,19 @@ async def test_delete_auto_forbidden(client, users, sessionmaker_):
     assert r.status_code == 403 and r.json()["code"] == FORBIDDEN_RESOURCE
 
 
+async def test_disabled_tuya_connection_blocks_device_command(client, users, sessionmaker_, _mock_ext):
+    owner, _, _ = users
+    sid = await make_auto(client, sessionmaker_, owner)
+    async with sessionmaker_() as db:
+        switch = await db.get(Switch, sid)
+        switch.control_proto = "tuya_cloud"
+        await db.commit()
+    result = await client.post(f"/v1/switches/{sid}/state", headers=bearer(await tok(owner)),
+                               json={"data": {"state": {"state": 1}}})
+    assert result.json()["code"] == OBJECT_NOT_FOUND
+    assert _mock_ext == []
+
+
 async def test_patch_auto_restricted_fields(client, users, sessionmaker_):
     o, _, _ = users
     sid = await make_auto(client, sessionmaker_, o)

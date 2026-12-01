@@ -70,7 +70,8 @@ async def _tuya_cloud_set_state(meta: dict, state: int) -> None:
         raise AppError(SERVER_ERROR, "Нет DP-кодов для отправки команды")
     client = await _tuya_cloud_client(meta)
     try:
-        await client.send_commands(meta["device_id"], commands)
+        if not await client.send_commands(meta["device_id"], commands):
+            raise AppError(SERVER_ERROR, "Tuya отклонила команду переключения")
     except TuyaError as exc:
         raise AppError(SERVER_ERROR, str(exc)) from exc
 
@@ -169,16 +170,14 @@ def _extract_path_value(path: str, resp: custom_switch_http.Reply):
     raise AppError(SERVER_ERROR, f"Неподдерживаемый path: {path}")
 
 
-def _evaluate_custom_response(spec: CustomResponse | None, resp: custom_switch_http.Reply) -> None:
+def _evaluate_custom_response(spec: CustomResponse | None, resp: custom_switch_http.Reply, state: int) -> None:
     if spec is None:
         if resp.status_code < 200 or resp.status_code >= 300:
             raise AppError(SERVER_ERROR, f"Устройство вернуло ошибку: {resp.status_code}")
         return
 
-    raw = _extract_path_value(spec.path, resp)
-    mapped = spec.map.get(str(raw))
-    if mapped is None:
-        raise AppError(SERVER_ERROR, f"Не удалось сопоставить значение '{raw}' из ответа устройства")
+    if _resolve_custom_response_state(spec, resp) != state:
+        raise AppError(SERVER_ERROR, "Устройство вернуло состояние, отличное от запрошенного")
 
 
 async def _custom_set_state(meta: dict, state: int, allow_local: bool) -> None:
@@ -188,7 +187,7 @@ async def _custom_set_state(meta: dict, state: int, allow_local: bool) -> None:
         action.request, allow_local,
         read_body=response_spec is not None and response_spec.path.startswith("json://body"),
     )
-    _evaluate_custom_response(response_spec, resp)
+    _evaluate_custom_response(response_spec, resp, state)
 
 
 def _resolve_custom_response_state(spec: CustomResponse, resp: custom_switch_http.Reply) -> int:

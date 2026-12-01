@@ -9,9 +9,14 @@ from __future__ import annotations
 # ffmpeg emits ftyp+moov within the first few hundred bytes; anything past this
 # means the stream is not the fragmented MP4 we expect, so stop buffering.
 MAX_INIT_SEGMENT_BYTES = 1024 * 1024
-# A segment is a moof plus its mdat, so a pending buffer larger than this means
-# the stream is malformed and framing it is pointless — forward it raw instead.
-MAX_PENDING_BYTES = 8 * 1024 * 1024
+# Reserve the three-byte cluster frame header. Producers target a smaller size
+# to leave room for MP4 metadata and the sample that crosses the muxer threshold.
+MAX_FRAGMENT_BYTES = 8 * 1024 * 1024 - 3
+MUX_FRAGMENT_SIZE = 4 * 1024 * 1024
+
+
+class FragmentTooLarge(ValueError):
+    """A complete fragment would exceed the media transport limit."""
 
 _MP4_HEADER_SIZE = 8
 _MP4_LARGE_SIZE = 1
@@ -40,7 +45,7 @@ def read_box(buf: bytearray | bytes, offset: int) -> tuple[bytes, int] | None:
             return None
         size = int.from_bytes(buf[offset + 8:offset + 16], "big")
         header_size = 16
-    elif size == _MP4_EXTENDS_TO_EOF or size < header_size:
+    if size == _MP4_EXTENDS_TO_EOF or size < header_size:
         return None
     if len(buf) - offset < size:
         return None
@@ -139,7 +144,7 @@ class Fmp4Splitter:
 
     def __init__(self) -> None:
         self.init_segment: bytes | None = None  # ftyp + moov
-        self.init_done: bool = False  # True once init was found OR gave up
+        self.init_done: bool = False
         self._init_buffer = bytearray()
         self._pending = bytearray()
 
@@ -154,11 +159,11 @@ class Fmp4Splitter:
         moof_offset = find_first_moof_offset(self._init_buffer)
         if moof_offset is None:
             if len(self._init_buffer) > MAX_INIT_SEGMENT_BYTES:
-                # No init segment in sight: give up instead of buffering the stream.
-                self._init_buffer.clear()
-                self.init_done = True
+                raise FragmentTooLarge("Missing fMP4 init segment within the buffer limit")
             return []
 
+        if moof_offset > MAX_INIT_SEGMENT_BYTES:
+            raise FragmentTooLarge("fMP4 init segment exceeds the buffer limit")
         self.init_segment = bytes(self._init_buffer[:moof_offset])
         self._pending.extend(self._init_buffer[moof_offset:])
         self._init_buffer.clear()
@@ -170,20 +175,19 @@ class Fmp4Splitter:
         pending = self._pending
         out: list[bytes] = []
         while True:
-            if len(pending) > MAX_PENDING_BYTES:
-                out.append(bytes(pending))
-                pending.clear()
-                return out
             box = read_box(pending, 0)
             if box is None:
+                self._check_size(len(pending))
                 return out
             box_type, size = box
+            self._check_size(size)
             if box_type != b"moof":
                 out.append(bytes(pending[:size]))
                 del pending[:size]
                 continue
             following = read_box(pending, size)
             if following is None:
+                self._check_size(len(pending))
                 return out  # wait for the rest of the mdat
             following_type, following_size = following
             if following_type != b"mdat":
@@ -191,5 +195,11 @@ class Fmp4Splitter:
                 del pending[:size]
                 continue
             total = size + following_size
+            self._check_size(total)
             out.append(bytes(pending[:total]))
             del pending[:total]
+
+    @staticmethod
+    def _check_size(size: int) -> None:
+        if size > MAX_FRAGMENT_BYTES:
+            raise FragmentTooLarge(f"fMP4 fragment exceeds {MAX_FRAGMENT_BYTES} bytes")

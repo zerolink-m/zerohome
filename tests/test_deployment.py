@@ -81,7 +81,10 @@ mode = os.environ["TEST_MODE"]
 if args[:2] == ["image", "inspect"]:
     print("registry/image@sha256:1234" if "RepoDigests" in args[3] else "new-image")
 elif args[0] == "inspect":
-    print("healthy" if "State" in args[2] else ("new-image" if mode == "unchanged" else "old-image"))
+    if "State.Running" in args[2]:
+        print("true")
+    else:
+        print("healthy" if "State" in args[2] else ("new-image" if mode == "unchanged" else "old-image"))
 elif args[0] == "compose":
     args = args[5:]
     if args[0] == "config":
@@ -92,6 +95,8 @@ elif args[0] == "compose":
         if mode == "backup-fail": sys.exit(1)
         print("-- test database backup")
     elif args[0] == "run" and mode == "migration-fail":
+        sys.exit(1)
+    elif args[0] == "run" and mode == "schema-mismatch" and "--check-heads" in args:
         sys.exit(1)
 '''
 
@@ -126,6 +131,7 @@ def test_update_orders_backup_migration_and_app_and_never_updates_mysql(tmp_path
     if mode == "backup-fail":
         assert not migrations and not app_up and result.returncode != 0
         assert not list(backup_dir.glob("*.sql.gz"))
+        assert calls[-1]["args"] == ["start", "app-container"]
     else:
         assert backup < migrations[0]
         assert list(backup_dir.glob("*.sql.gz"))
