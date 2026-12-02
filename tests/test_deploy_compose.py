@@ -471,6 +471,24 @@ def test_control_stops_only_the_app(tmp_path):
     assert commands == [["stop", "-t", "60", "app"]]
 
 
+def test_control_starts_app_with_deployment_config(tmp_path):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    control = shutil.copy2(ROOT / "control.sh", checkout)
+    compose = checkout / "docker-compose.yml"
+    shutil.copy2(ROOT / "templates/compose.external-db.yaml", compose)
+    config = tmp_path / "deployment.conf"
+    config.write_text("DB_HOST=shared-db\n")
+
+    result, calls, commands = _run_update(
+        tmp_path, {"ZEROHOME_DEPLOY_CONFIG": str(config)}, [control, "start"],
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert calls[0]["args"][:5] == ["compose", "--env-file", str(config), "-f", str(compose)]
+    assert commands == [["up", "-d", "--no-build", "--no-recreate", "--wait", "--wait-timeout", "180", "app"]]
+
+
 @pytest.mark.parametrize("schema_matches", [True, False])
 def test_control_rebuild_remote_uses_committed_source_and_checks_schema(tmp_path, schema_matches):
     repo = tmp_path / "checkout"

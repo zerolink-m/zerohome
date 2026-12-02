@@ -5,6 +5,8 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
+from app.services.torch_runtime import configure_torch
+
 logger = logging.getLogger("app.services.motion_detection")
 
 _yolo_model = None
@@ -26,6 +28,7 @@ def _get_yolo_model():
     with _model_lock:
         if _yolo_model is None:
             try:
+                configure_torch()
                 from ultralytics import YOLO
                 logger.info("Loading YOLOv8 model...")
                 _yolo_model = YOLO('yolov8n.pt')  # Nano model (fast)

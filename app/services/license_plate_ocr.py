@@ -8,6 +8,8 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from app.services.torch_runtime import configure_torch
+
 logger = logging.getLogger(__name__)
 
 # Lazy-loaded OCR reader
@@ -19,6 +21,7 @@ def _get_reader():
     global _reader
     if _reader is None:
         try:
+            configure_torch()
             import easyocr
             logger.info("Initializing EasyOCR reader for Russian license plates...")
             _reader = easyocr.Reader(['en', 'ru'], gpu=False)

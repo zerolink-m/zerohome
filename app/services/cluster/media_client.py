@@ -16,6 +16,7 @@ import contextlib
 import logging
 from collections.abc import Callable
 
+from app.core.logging import RepeatedWarnings
 from app.services.cluster.media_protocol import (
     PROTO_VERSION,
     TYPE_ERROR,
@@ -72,6 +73,8 @@ class _Peer:
         self._ready = asyncio.Event()
         self.stopped = False
         self.connected = False
+        self._connection_warnings = RepeatedWarnings(logger)
+        self._connection_failure: tuple[type[OSError], int | None] | None = None
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -128,6 +131,17 @@ class _Peer:
                 logger.error("cluster media: %s", exc)
                 self.stopped = True
                 break
+            except OSError as exc:
+                if self.stopped:
+                    break
+                failure = (type(exc), exc.errno)
+                if self._connection_failure != failure:
+                    self._connection_warnings.clear(self._connection_failure)
+                    self._connection_failure = failure
+                self._connection_warnings.warn(
+                    failure, "Connection unavailable peer=%s address=%s:%s reason=%s",
+                    self.node_id, self.host, self.port, exc,
+                )
             except Exception as exc:
                 if self.stopped:
                     break
@@ -147,6 +161,11 @@ class _Peer:
         self._writer = writer
         try:
             await self._handshake(reader, writer)
+            if self._connection_failure is not None:
+                repeats = self._connection_warnings.clear(self._connection_failure)
+                self._connection_failure = None
+                logger.info("Connection restored peer=%s address=%s:%s unlogged_repeats=%d",
+                            self.node_id, self.host, self.port, repeats or 0)
             self.connected = True
             self._ready.set()
             ping = asyncio.create_task(self._ping(writer), name=f"cluster-media-ping-{self.node_id}")

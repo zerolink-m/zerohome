@@ -12,7 +12,7 @@ usage() {
     cat <<'EOF'
 Usage: sudo ./control.sh [--mode builtin|external|host] [COMMAND]
 
-Commands: restart, install, install-external, join, update, rebuild,
+Commands: start, restart, install, install-external, join, update, rebuild,
           status, logs, diagnose, backup, stop, compose-init, enable-auto-update, disable-auto-update.
 Without a command, opens the interactive menu.
 Use compose-init to copy the selected template to docker-compose.yml.
@@ -53,6 +53,7 @@ ZeroHome
  10. Остановить приложение
  11. Включить автообновление
  12. Выключить автообновление
+ 13. Запустить приложение
   0. Выход
 EOF
     read -r -p 'Выбор: ' choice || exit 0
@@ -77,6 +78,7 @@ EOF
         10) action=stop ;;
         11) action=enable-auto-update ;;
         12) action=disable-auto-update ;;
+        13) action=start ;;
         *) fail 'Неизвестный пункт меню.' ;;
     esac
 fi
@@ -103,7 +105,7 @@ case "$action" in
         printf '%s\n' 'Автообновление выключено.'
         exit 0
         ;;
-    restart|update|rebuild|status|logs|diagnose|backup|stop|compose-init|enable-auto-update) ;;
+    start|restart|update|rebuild|status|logs|diagnose|backup|stop|compose-init|enable-auto-update) ;;
     *) fail 'Unknown command. See ./control.sh --help.' ;;
 esac
 
@@ -206,7 +208,7 @@ if [[ "$action" == backup && "$mode" != builtin ]]; then
 fi
 
 case "$action" in
-    restart|rebuild|backup|stop)
+    start|restart|rebuild|backup|stop)
         backup_dir="${ZEROHOME_BACKUP_DIR:-/var/backups/zerohome}"
         mkdir -p -- "$backup_dir"
         exec 9>"$backup_dir/update.lock"
@@ -215,6 +217,9 @@ case "$action" in
 esac
 
 case "$action" in
+    start)
+        "${compose[@]}" up -d --no-build --no-recreate --wait --wait-timeout 180 app
+        ;;
     restart)
         container="$("${compose[@]}" ps -aq app)"
         [[ -n "$container" ]] || fail 'Application container not found. Run installation first.'

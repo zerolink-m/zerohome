@@ -18,6 +18,7 @@ from app.core.response import CURSED_ENVELOPE_MARKER, CURSED_VERSION, respond, s
 from app.services import stats_collector
 
 log = logging.getLogger(__name__)
+access_log = logging.getLogger("app.http")
 _HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
 
@@ -31,10 +32,10 @@ class CursedMiddleware:
             return
 
         rid = new_request_id()
-        request_id_var.set(rid)
+        request_token = request_id_var.set(rid)
         started = time.perf_counter()
-        started_var.set(started)
-        warnings_var.set(None)
+        started_token = started_var.set(started)
+        warnings_token = warnings_var.set(None)
         extra: dict[str, str] = {}
         state = {"started": False}
         hls_active = False
@@ -70,6 +71,15 @@ class CursedMiddleware:
                 route = scope.get("route")
                 path = getattr(route, "path", "unmatched")
                 method = scope["method"] if scope["method"] in _HTTP_METHODS else "OTHER"
+                level = logging.INFO
+                if status >= 500:
+                    level = logging.ERROR
+                elif path == "/v1/health" and 200 <= status < 300:
+                    level = logging.DEBUG
+                access_log.log(
+                    level, "%s %s status=%d duration_ms=%.1f", method, path, status, elapsed * 1000,
+                    extra={"request_id": rid},
+                )
                 stats_collector.record_request_time(f"{method} {path}", elapsed)
                 if status >= 400:
                     stats_collector.record_error(f"HTTP {status}", status)
@@ -108,12 +118,16 @@ class CursedMiddleware:
 
             await self.app(scope, receive, send_wrapper)
         except Exception:  # noqa: BLE001 - last resort, see docstring
-            log.exception("unhandled exception on %s %s", scope.get("method"), scope.get("path"))
+            path = getattr(scope.get("route"), "path", "unmatched")
+            log.exception("unhandled exception on %s %s", scope.get("method"), path)
             if state["started"]:
                 raise
             await respond(
                 codes.SERVER_ERROR, error={"error": "Internal server error"},
             )(scope, receive, send_wrapper)
         finally:
+            warnings_var.reset(warnings_token)
+            started_var.reset(started_token)
+            request_id_var.reset(request_token)
             if hls_active:
                 stats_collector.record_stream_inactive("hls")

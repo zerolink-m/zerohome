@@ -148,5 +148,6 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
 
 
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    log.exception("unhandled exception on %s %s", request.method, request.url.path, exc_info=exc)
+    path = getattr(request.scope.get("route"), "path", "unmatched")
+    log.exception("unhandled exception on %s %s", request.method, path, exc_info=exc)
     return error_response(AppError(codes.SERVER_ERROR, "Internal server error"))

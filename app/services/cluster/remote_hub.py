@@ -25,6 +25,7 @@ from typing import Any, Callable
 from sqlalchemy import select
 
 from app.core.config import settings as app_settings
+from app.core.logging import RepeatedWarnings
 from app.db import session as db_session
 from app.models.node import Assignment, Node
 from app.services.cluster.media_client import MediaClient
@@ -71,6 +72,7 @@ class RemoteHub:
         self._tasks: dict[int, asyncio.Task] = {}
         self._remote: set[int] = set()
         self._generation: dict[int, tuple[str, int, str]] = {}
+        self._owner_warnings = RepeatedWarnings(logger)
         self.running = False
 
     def hub(self) -> IngestHub:
@@ -214,7 +216,7 @@ class RemoteHub:
                         await asyncio.sleep(min(0.5, self._watch))
                         continue
                     self._generation[cam_id] = target
-                    logger.info("cluster media: cam %s pulled from %s generation %s", cam_id, owner, generation)
+                    logger.debug("Remote camera subscribed cam=%s peer=%s generation=%s", cam_id, owner, generation)
                 for _ in range(max(1, int(self._watch / 0.05))):
                     if not self._interested(cam_id) or self._generation.get(cam_id) != target:
                         break
@@ -265,6 +267,9 @@ class RemoteHub:
         if not self._serving(cam_id) or not data:
             return
         self.hub().get(cam_id).feed_remote(init=data)
+        repeats = self._owner_warnings.clear(cam_id)
+        if repeats is not None:
+            logger.info("Remote camera stream restored cam=%s unlogged_repeats=%d", cam_id, repeats)
 
     def _on_fragment(self, cam_id: int, data: bytes) -> None:
         if not self._serving(cam_id) or not data:
@@ -294,9 +299,11 @@ class RemoteHub:
             hub.set_state(STATE_OFFLINE)
 
     def _on_error(self, cam_id: int, code: str) -> None:
-        logger.info("cluster media: cam %s remote error %s", cam_id, code)
         if code == "not_owner":
+            self._owner_warnings.warn(cam_id, "Remote subscription rejected cam=%s reason=not_owner", cam_id)
             self._generation.pop(cam_id, None)
+        else:
+            logger.info("cluster media: cam %s remote error %s", cam_id, code)
 
 
 _bridge: RemoteHub | None = None

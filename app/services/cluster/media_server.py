@@ -27,6 +27,7 @@ from typing import Any, Callable
 from sqlalchemy import select
 
 from app.core.config import settings as app_settings
+from app.core.logging import RepeatedWarnings
 from app.db import session as db_session
 from app.models.node import Assignment
 from app.services.cluster.media_protocol import (
@@ -289,7 +290,9 @@ class _Conn:
             self._send_error(channel, ERR_UNKNOWN_CAM)
             return
         if not await self.server.owns(cam_id):
-            logger.info("cluster media: SUBSCRIBE cam %s from %s rejected (not owner)", cam_id, self.peer)
+            self.server._owner_warnings.warn(
+                (cam_id, self.peer), "Subscription rejected cam=%s peer=%s reason=not_owner", cam_id, self.peer,
+            )
             self._send_error(channel, ERR_NOT_OWNER)
             return
         existing = self._channels.get(channel)
@@ -305,6 +308,7 @@ class _Conn:
         if existing is not None:
             await self._stop_channel(channel)
         ch = _Channel(channel, cam_id)
+        self.server._owner_warnings.clear((cam_id, self.peer))
         self._channels[channel] = ch
         self._rr.append(ch)
         ch.task = asyncio.create_task(self._pump(ch), name=f"cluster-media-relay-{cam_id}")
@@ -457,6 +461,7 @@ class MediaServer:
         self.output_open = asyncio.Event()
         self.output_open.set()
         self.peak_buffered = 0
+        self._owner_warnings = RepeatedWarnings(logger)
         self._server: asyncio.AbstractServer | None = None
         self._conns: set[_Conn] = set()
 
