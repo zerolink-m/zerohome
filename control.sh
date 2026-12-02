@@ -41,44 +41,43 @@ if [[ -z "$action" ]]; then
     [[ -t 0 ]] || fail 'Specify a command when running without a terminal. See ./control.sh --help.'
     cat <<'EOF'
 ZeroHome
-  1. Перезапустить приложение
-  2. Установить с встроенной MySQL
-  3. Установить с внешней MySQL или подключить вторую ноду
-  4. Обновить из реестра
-  5. Пересобрать из удалённого кода (origin/main)
-  6. Статус контейнеров
-  7. Логи приложения
-  8. Проверить MySQL и связь с соседними нодами
-  9. Сделать бэкап встроенной MySQL
- 10. Остановить приложение
- 11. Включить автообновление
- 12. Выключить автообновление
- 13. Запустить приложение
+  1. Старт
+  2. Остановка
+  3. Перезапуск
+  4. Установка
+  5. Обновление
+  6. Включить автообновление
+  7. Выключить автообновление
+  8. Статус
+  9. Логи
   0. Выход
 EOF
     read -r -p 'Выбор: ' choice || exit 0
     case "$choice" in
         0) exit 0 ;;
-        1) action=restart ;;
-        2) action=install ;;
-        3)
-            printf '%s\n' '  1. Новая установка с внешней БД' '  2. Вторая нода с существующей БД ZeroHome'
-            read -r -p 'Выбор [1/2]: ' choice || exit 0
+        1) action=start ;;
+        2) action=stop ;;
+        3) action=restart ;;
+        4)
+            printf '%s\n' '  1. Встроенная MySQL' '  2. Внешняя MySQL'
+            read -r -p 'Тип базы данных [1/2]: ' choice || exit 0
             case "$choice" in
-                1) action=install-external ;;
-                2) action=join ;;
+                1) action=install ;;
+                2)
+                    printf '%s\n' '  1. Новая установка с внешней БД' '  2. Подключить ноду к существующей БД ZeroHome'
+                    read -r -p 'Выбор [1/2]: ' choice || exit 0
+                    case "$choice" in
+                        1) action=install-external ;;
+                        2) action=join ;;
+                        *) fail 'Выберите 1 или 2.' ;;
+                    esac ;;
                 *) fail 'Выберите 1 или 2.' ;;
             esac ;;
-        4) action=update ;;
-        5) action=rebuild ;;
-        6) action=status ;;
-        7) action=logs ;;
-        8) action=diagnose ;;
-        9) action=backup ;;
-        10) action=stop ;;
-        11) action=enable-auto-update ;;
-        12) action=disable-auto-update ;;
-        13) action=start ;;
+        5) action=update ;;
+        6) action=enable-auto-update ;;
+        7) action=disable-auto-update ;;
+        8) action=status ;;
+        9) action=logs ;;
         *) fail 'Неизвестный пункт меню.' ;;
     esac
 fi
