@@ -1,5 +1,6 @@
 """Compose profiles, node environment, migration lock and external-db updates."""
 import asyncio
+import fcntl
 import gzip
 import importlib.util
 import json
@@ -389,6 +390,35 @@ def _run_update(tmp_path, extra, command=None):
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     commands = [call["args"][5:] for call in calls if call["args"][0] == "compose"]
     return result, calls, commands
+
+
+def test_control_update_explains_busy_lock(tmp_path):
+    config = tmp_path / "deployment.conf"
+    config.write_text("DB_HOST=shared-db\n")
+    env = {**os.environ, "ZEROHOME_DEPLOY_CONFIG": str(config), "ZEROHOME_BACKUP_DIR": str(tmp_path)}
+    with (tmp_path / "update.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = subprocess.run(
+            [str(ROOT / "control.sh"), "update"], env=env, capture_output=True, text=True, timeout=5,
+        )
+
+    assert result.returncode == 0, result.stderr
+    assert "уже выполняется другая операция ZeroHome" in result.stdout
+    assert "./control.sh auto-update-logs" in result.stdout
+
+
+def test_control_follows_auto_update_journal_without_deploy_config(tmp_path):
+    journalctl = tmp_path / "journalctl"
+    journalctl.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    journalctl.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+           "ZEROHOME_DEPLOY_CONFIG": str(tmp_path / "missing.conf")}
+    result = subprocess.run(
+        [str(ROOT / "control.sh"), "auto-update-logs"], env=env, capture_output=True, text=True, timeout=5,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["-u", "zerohome-update.service", "-n", "100", "--follow", "--no-pager"]
 
 
 @pytest.mark.parametrize("command", ["join", "update"])

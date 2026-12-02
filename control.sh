@@ -13,7 +13,8 @@ usage() {
 Usage: sudo ./control.sh [--mode builtin|external|host] [COMMAND]
 
 Commands: start, restart, install, install-external, join, update, rebuild,
-          status, logs, diagnose, backup, stop, compose-init, enable-auto-update, disable-auto-update.
+          status, logs, auto-update-logs, diagnose, backup, stop, compose-init,
+          enable-auto-update, disable-auto-update.
 Without a command, opens the interactive menu.
 Use compose-init to copy the selected template to docker-compose.yml.
 Use rebuild to build origin/main with the active Compose configuration.
@@ -50,6 +51,7 @@ ZeroHome
   7. Выключить автообновление
   8. Статус
   9. Логи
+ 10. Логи автообновления
   0. Выход
 EOF
     read -r -p 'Выбор: ' choice || exit 0
@@ -78,12 +80,16 @@ EOF
         7) action=disable-auto-update ;;
         8) action=status ;;
         9) action=logs ;;
+        10) action=auto-update-logs ;;
         *) fail 'Неизвестный пункт меню.' ;;
     esac
 fi
 
 [[ "$config" == /* ]] || config="$PWD/$config"
 case "$action" in
+    auto-update-logs)
+        exec journalctl -u zerohome-update.service -n 100 --follow --no-pager
+        ;;
     install|install-external|join)
         if [[ "$action" == join && -r "$config" ]]; then
             exec env ZEROHOME_DEPLOY_CONFIG="$config" ZEROHOME_EXTERNAL_DB=1 ZEROHOME_MIGRATE=0 "$root/deploy/update.sh"

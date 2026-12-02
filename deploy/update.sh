@@ -13,7 +13,14 @@ CONFIG="${ZEROHOME_DEPLOY_CONFIG:-/etc/zerohome/deployment.conf}"
 BACKUPS="${ZEROHOME_BACKUP_DIR:-/var/backups/zerohome}"
 mkdir -p "$BACKUPS"
 exec 9>"$BACKUPS/update.lock"
-flock -n 9 || exit 0
+flock -n -E 75 9 || {
+    lock_status=$?
+    if [[ "$lock_status" == 75 ]]; then
+        printf '%s\n' 'Обновление пропущено: уже выполняется другая операция ZeroHome. Журнал автообновления: ./control.sh auto-update-logs'
+        exit 0
+    fi
+    exit "$lock_status"
+}
 cd "$ROOT"
 
 external=0
