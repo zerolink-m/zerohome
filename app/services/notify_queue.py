@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.notification import KINDS, NotificationJob
 
 _NO_MATCH = {"synchronize_session": False}
+PHOTO_JPEG_FIELD = "photo_jpeg_b64"
 
 
 def retry_delay(attempts: int) -> int:
@@ -154,8 +155,11 @@ def _owned(job: NotificationJob):
 
 async def complete(db: AsyncSession, job: NotificationJob, now: int) -> bool:
     """Mark the job sent. False when this generation no longer owns it."""
+    values = {"state": "sent", "updated_at": now}
+    if isinstance(job.payload, dict) and PHOTO_JPEG_FIELD in job.payload:
+        values["payload"] = {key: value for key, value in job.payload.items() if key != PHOTO_JPEG_FIELD}
     res = await db.execute(
-        update(NotificationJob).where(*_owned(job)).values(state="sent", updated_at=now),
+        update(NotificationJob).where(*_owned(job)).values(**values),
         execution_options=_NO_MATCH,
     )
     if res.rowcount == 1:
@@ -183,6 +187,10 @@ async def fail(db: AsyncSession, job: NotificationJob, now: int, max_attempts: i
         values = {"state": "failed", "updated_at": now}
     if delivered:
         values["payload"] = _merge_delivered(job.payload, delivered)
+    if values["state"] == "failed":
+        payload = values.get("payload", job.payload)
+        if isinstance(payload, dict) and PHOTO_JPEG_FIELD in payload:
+            values["payload"] = {key: value for key, value in payload.items() if key != PHOTO_JPEG_FIELD}
     res = await db.execute(
         update(NotificationJob).where(*_owned(job)).values(**values),
         execution_options=_NO_MATCH,

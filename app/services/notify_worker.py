@@ -5,13 +5,13 @@ while we hold the global 'notify' lease (resource_id 0). The lease is taken here
 ClusterRunner, so the two loops stay separate; the right is the same one, so two nodes never
 intentionally send at once. A node whose notify capability is off never takes it.
 
-A job with a photo_key waits while the motion row is still 'uploading' (not a failed attempt).
-Once the photo is 'ready' the bytes are read from the storage layer and attached. 'failed', a
-missing object, or an upload that never finished, is delivered as text.
+New S3 jobs carry the JPEG directly and can be sent while the upload is in progress.
+Jobs with only a photo key wait for the upload and read the bytes from storage.
 """
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import logging
 import secrets
@@ -237,21 +237,29 @@ async def deliver_batch(now: int | None = None, node_id: str | None = None,
 
 
 async def _handle(job, now: int, sent: list[int]) -> None:
-    async with AsyncSessionLocal() as db:
-        action = await _photo_action(db, job, now)
-    if action == "wait":
-        async with AsyncSessionLocal() as db:
-            await notify_queue.defer(db, job, now, _DEFER_SECONDS)
-        return
     photo: bytes | None = None
-    if action == "send" and job.photo_key:
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    jpeg = payload.get(notify_queue.PHOTO_JPEG_FIELD) if job.kind == "motion" else None
+    if isinstance(jpeg, str) and jpeg:
         try:
-            photo = await storage_layer.get_storage().get(job.photo_key)
-        except Exception as exc:
-            logger.warning("notification job %s photo read failed: %s", job.id, type(exc).__name__)
+            photo = base64.b64decode(jpeg, validate=True)
+        except ValueError:
+            logger.warning("notification job %s has an invalid JPEG payload", job.id)
+    if photo is None:
+        async with AsyncSessionLocal() as db:
+            action = await _photo_action(db, job, now)
+        if action == "wait":
             async with AsyncSessionLocal() as db:
-                await notify_queue.fail(db, job, int(time.time()), _MAX_ATTEMPTS)
+                await notify_queue.defer(db, job, now, _DEFER_SECONDS)
             return
+        if action == "send" and job.photo_key:
+            try:
+                photo = await storage_layer.get_storage().get(job.photo_key)
+            except Exception as exc:
+                logger.warning("notification job %s photo read failed: %s", job.id, type(exc).__name__)
+                async with AsyncSessionLocal() as db:
+                    await notify_queue.fail(db, job, int(time.time()), _MAX_ATTEMPTS)
+                return
     async with AsyncSessionLocal() as db:
         ok, _ = await _send(db, job, photo, sent)
     async with AsyncSessionLocal() as db:
@@ -311,6 +319,9 @@ async def _send_motion(db, job, photo: bytes | None, payload: dict,
         event = (await db.scalars(select(MotionEvent).where(
             MotionEvent.cam_id == job.device_id, MotionEvent.photo_key == job.photo_key,
         ).order_by(MotionEvent.id.desc()).limit(1))).first()
+    if event is None and notify_queue.PHOTO_JPEG_FIELD in payload:
+        # A queued copy must not outlive deletion of the motion event.
+        photo = None
     object_type = event.object_type if event is not None else payload.get("object_type")
     recipients = (
         push.users_with_device_access("cams", job.device_id)

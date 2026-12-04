@@ -54,11 +54,11 @@ def _patch_store(monkeypatch, sessionmaker_, store: _Store):
     monkeypatch.setattr("app.services.storage.get_storage", lambda: store)
 
 
-async def _save(jpeg=b"\xff\xd8pic"):
+async def _save(jpeg=b"\xff\xd8pic", cam_id=3, user_id=9):
     return await save_motion_event_and_photo(
-        cam_id=3, detected_at=1_700_000_000, object_type="person", confidence=0.8,
+        cam_id=cam_id, detected_at=1_700_000_000, object_type="person", confidence=0.8,
         object_size=0.1, license_plate=None, photo_filename="1700000000_person_80.jpg",
-        bbox=(1, 2, 3, 4), notified_user_ids=[9], message="detected", jpeg=jpeg,
+        bbox=(1, 2, 3, 4), notified_user_ids=[user_id], message="detected", jpeg=jpeg,
     )
 
 
@@ -208,18 +208,72 @@ async def test_delete_motion_event_is_idempotent_when_photo_is_missing(monkeypat
     assert db.event is None and db.committed
 
 
-def _http(monkeypatch, recorder):
+def _http(monkeypatch, recorder, status=200):
     real = httpx.AsyncClient
+    provider = {"status": status}
 
     def handler(request: httpx.Request):
         recorder.append(request)
-        return httpx.Response(200, json={"ok": True})
+        code = provider["status"]
+        return httpx.Response(code, json={"ok": code == 200})
 
     def factory(*args, **kwargs):
         kwargs["transport"] = httpx.MockTransport(handler)
         return real(*args, **kwargs)
 
     monkeypatch.setattr("app.services.push.httpx.AsyncClient", factory)
+    return provider
+
+
+@pytest.mark.parametrize("s3_fails", [True, False])
+async def test_s3_and_telegram_deliver_motion_photo_independently(
+    sessionmaker_, monkeypatch, mk_user, mk_cam, s3_fails,
+):
+    from app.models.push_settings import PushSettings
+    from app.services.notify_queue import PHOTO_JPEG_FIELD
+
+    owner = await mk_user("independent@x.io")
+    cam = await mk_cam(owner)
+    monkeypatch.setattr(settings, "STORAGE_BACKEND", "s3")
+    monkeypatch.setattr(notify_worker, "AsyncSessionLocal", sessionmaker_)
+    store = _Store(fail_times=2 if s3_fails else 0)
+    _patch_store(monkeypatch, sessionmaker_, store)
+    requests = []
+    provider = _http(monkeypatch, requests, status=200 if s3_fails else 503)
+    async with sessionmaker_() as db:
+        user = await db.get(User, owner)
+        user.push = "telegram"
+        user.pushmeta = {"telegram": {"bot_token": "123456:SECRET-TOKEN", "telegram_id": 7}}
+        db.add(PushSettings(
+            id=1, user_id=owner, device_type="cams", device_id=cam,
+            motion_detection_enabled=1, created_at=1, updated_at=1,
+        ))
+        await db.commit()
+
+    async def unavailable_read(key):
+        pytest.fail("Telegram attempted to read the JPEG from S3")
+
+    monkeypatch.setattr(store, "get", unavailable_read)
+    jpeg = b"\xff\xd8independent"
+    event_id = await _save(jpeg=jpeg, cam_id=cam, user_id=owner)
+    assert await notify_worker.deliver_batch(now=1_700_000_000, node_id="another-node") == 1
+    assert requests[0].url.path.endswith("/sendPhoto") and jpeg in requests[0].content
+
+    async with sessionmaker_() as db:
+        event = await db.get(MotionEvent, event_id)
+        job = (await db.execute(select(NotificationJob))).scalar_one()
+    if s3_fails:
+        assert event.photo_state == "failed" and store.data == {}
+        assert job.state == "sent" and PHOTO_JPEG_FIELD not in job.payload
+    else:
+        assert event.photo_state == "ready" and store.data[event.photo_key] == jpeg
+        assert job.state == "pending" and PHOTO_JPEG_FIELD in job.payload
+        requests.clear()
+        provider["status"] = 200
+        assert await notify_worker.deliver_batch(now=job.available_at, node_id="retry-node") == 1
+        assert len(requests) == 1 and requests[0].url.path.endswith("/sendPhoto")
+        sent = await _job(sessionmaker_, job.id)
+        assert sent.state == "sent" and PHOTO_JPEG_FIELD not in sent.payload
 
 
 async def test_notification_waits_while_uploading_then_sends_photo(

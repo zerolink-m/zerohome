@@ -1,16 +1,18 @@
 """Persist a motion event, its photo, and the notification job.
 
-When there are push recipients, the event (photo_state='uploading') and job are
-committed together. The bytes are stored afterwards with one retry. If uploading
-fails, the worker delivers the notification as text.
+The event and notification job are committed together before photo storage.
+For S3, the job carries the JPEG so delivery can proceed on any node while
+the photo upload is still in progress or after it fails.
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 
 from sqlalchemy import update
 
+from app.core.config import settings
 from app.db.session import AsyncSessionLocal
 from app.models.motion_event import MotionEvent
 from app.services import notify_queue
@@ -58,6 +60,9 @@ async def save_motion_event_and_photo(
         )
         db.add(event)
         if notified_user_ids:
+            payload = {"object_type": object_type, "user_ids": list(notified_user_ids)}
+            if settings.STORAGE_BACKEND.strip().lower() == "s3":
+                payload[notify_queue.PHOTO_JPEG_FIELD] = base64.b64encode(jpeg).decode("ascii")
             await notify_queue.enqueue(
                 db,
                 kind="motion",
@@ -65,7 +70,7 @@ async def save_motion_event_and_photo(
                 device_id=cam_id,
                 message=message,
                 photo_key=key,
-                payload={"object_type": object_type, "user_ids": list(notified_user_ids)},
+                payload=payload,
                 now=detected_at,
             )
         await db.commit()
