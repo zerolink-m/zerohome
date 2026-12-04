@@ -241,3 +241,11 @@ yolov8n.pt
 
 # Local Docker deployment
 /docker-compose.yml
+
+# Local working files
+/docs/agent-workflow-prompt.md
+/docs/bug-audit-2026-11-26.md
+/docs/multi-node-plan.md
+/docs/zerocams-audit-report.md
+/nohup.out
+/test
