@@ -55,7 +55,7 @@ async def test_supported_streams_use_local_capability_in_cluster(monkeypatch):
 async def test_hls_local_capability_blocks_playback(monkeypatch, cluster_enabled):
     monkeypatch.setattr(settings, "CLUSTER_ENABLED", cluster_enabled)
     monkeypatch.setattr(settings, "HLS_ENABLED", True)
-    monkeypatch.setattr(hls, "_get_cam_for_access", lambda *_: _async_value(_cam()))
+    monkeypatch.setattr(hls, "_get_cam_for_access", lambda *_, allow_connection: _async_value(_cam()))
     monkeypatch.setattr(hls, "worker_enabled", lambda *_: False)
     monkeypatch.setattr(hls.HLS_BUDGET, "charge", _async_noop)
 
@@ -89,7 +89,7 @@ async def test_webrtc_local_capability_blocks_playback(monkeypatch, cluster_enab
     monkeypatch.setattr(settings, "WEBRTC_ENABLED", True)
     monkeypatch.setattr(auth, "extract_token_flexible", lambda *_: "token")
     monkeypatch.setattr(auth, "authorize_device_token", lambda *_: _async_value(SimpleNamespace(uid=1)))
-    monkeypatch.setattr(webrtc, "_get_cam_for_access", lambda *_: _async_value(_cam()))
+    monkeypatch.setattr(webrtc, "_get_cam_for_access", lambda *_, allow_connection: _async_value(_cam()))
     monkeypatch.setattr(webrtc.WEBRTC_BUDGET, "charge", _async_noop)
     monkeypatch.setattr(webrtc, "worker_enabled", lambda *_: False)
 
