@@ -44,7 +44,7 @@ async def get_hls_playlist(
     if not settings.HLS_ENABLED:
         raise AppError(BAD_REQUEST, "HLS стриминг отключен")
 
-    cam = await _get_cam_for_access(id, ctx, db)
+    cam = await _get_cam_for_access(id, ctx, db, allow_connection=True)
     await HLS_BUDGET.charge(request, 1)
     if not worker_enabled(settings, "hls"):
         raise AppError(BAD_REQUEST, "HLS стриминг отключен на этой ноде")
@@ -161,7 +161,7 @@ async def get_hls_segment(
     if not segment.endswith(".ts") or "/" in segment or "\\" in segment or segment in (".", ".."):
         raise AppError(FILE_NOT_FOUND, "Segment not found")
 
-    cam = await _get_cam_for_access(id, ctx, db)
+    cam = await _get_cam_for_access(id, ctx, db, allow_connection=True)
     await HLS_BUDGET.charge(request, 1)
     if not worker_enabled(settings, "hls"):
         raise AppError(BAD_REQUEST, "HLS стриминг отключен на этой ноде")

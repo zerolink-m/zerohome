@@ -19,9 +19,9 @@ Without a command, opens the interactive menu.
 Use compose-init to copy the selected template to docker-compose.yml.
 Use rebuild to build origin/main with the active Compose configuration.
 Set ZEROHOME_DEPLOY_CONFIG to use a different deployment.conf.
-For an external database, update defaults to follower mode. Set
-ZEROHOME_MIGRATE=1 explicitly on the node responsible for migrations.
-The same default applies when installing an update timer for an external database.
+Use ZEROHOME_MIGRATE for standalone databases. If cluster mode is enabled
+in the shared DB, every node can migrate under a common MySQL lock.
+Set ZEROHOME_CLUSTER_MIGRATE=0 on every node to disable cluster migrations.
 EOF
 }
 
@@ -152,6 +152,8 @@ if [[ "$action" == enable-auto-update ]]; then
                         print "Environment=ZEROHOME_EXTERNAL_DB=1"
                         print "Environment=ZEROHOME_MIGRATE=" (ENVIRON["ZEROHOME_MIGRATE"] == "1" ? 1 : 0)
                     }
+                    if (ENVIRON["ZEROHOME_CLUSTER_MIGRATE"] == "0")
+                        print "Environment=ZEROHOME_CLUSTER_MIGRATE=0"
                     print "Environment=\"ZEROHOME_DEPLOY_CONFIG=" ENVIRON["UPDATE_CONFIG_VALUE"] "\""
                     next
                 }
@@ -233,7 +235,7 @@ case "$action" in
         ;;
     update)
         case "$mode" in
-            builtin) external=0; migrate=1 ;;
+            builtin) external=0; migrate="${ZEROHOME_MIGRATE:-1}" ;;
             external) external=1; migrate="${ZEROHOME_MIGRATE:-0}" ;;
             host) fail 'This host uses a local image. Run ./control.sh rebuild to deploy local code.' ;;
         esac

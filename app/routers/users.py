@@ -28,6 +28,7 @@ from app.models.switch import Switch
 from app.models.user import User
 from app.schemas.user import UserCreate, UserOut, UserPatch
 from app.services import camera_deletion, motion_lifecycle
+from app.services.connection_access import remove_connection_invitations
 
 router = APIRouter(prefix="/v1/users", tags=["users"])
 
@@ -155,6 +156,9 @@ async def _apply_patch(db: AsyncSession, user: User, body: UserPatch, payload: T
 
 
 async def _delete_user_cascade(db: AsyncSession, id: int, user: User) -> list[int]:
+    owned_connections = (
+        await db.execute(select(Connection).where(Connection.uid == id).order_by(Connection.id).with_for_update())
+    ).scalars().all()
     owned_cams = (await db.execute(select(Cam).where(Cam.ownuser == id))).scalars().all()
     for cam in owned_cams:
         await camera_deletion.delete_camera(cam, db)
@@ -173,10 +177,8 @@ async def _delete_user_cascade(db: AsyncSession, id: int, user: User) -> list[in
         )
         await db.delete(switch)
 
-    owned_connections = (
-        await db.execute(select(Connection).where(Connection.uid == id))
-    ).scalars().all()
     for connection in owned_connections:
+        await remove_connection_invitations(db, connection.id)
         await db.delete(connection)
 
     sessions = (await db.execute(select(SessionModel).where(SessionModel.uid == id))).scalars().all()

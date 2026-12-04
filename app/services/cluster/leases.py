@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import and_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -64,7 +64,7 @@ async def try_acquire(db: AsyncSession, function: str, resource_id: int, node_id
     ``holder`` is this process's token. A live row owned by ``node_id`` but stamped
     with a different token belongs to another process: this one does not extend it
     and is not its owner. A token-less caller (None) keeps the old same-node extend.
-    An expired row can be taken by anyone, including a restarted process.
+    A free or expired row with an active handoff is reserved for its recipient.
     """
     key = and_(Assignment.function == function, Assignment.resource_id == resource_id)
     new_expiry = now + ttl
@@ -82,6 +82,7 @@ async def try_acquire(db: AsyncSession, function: str, resource_id: int, node_id
                 continue  # someone created it first: re-read
         # Snapshot values now; the read starts a transaction we must end.
         owner, gen, exp, row_holder = row.owner_node_id, row.generation, row.expires_at, row.holder
+        receiver, transfer_expiry = row.transfer_node_id, row.transfer_expires_at
         await db.rollback()
         if owner == node_id and exp > now:
             if holder is not None and row_holder not in (None, holder):
@@ -97,11 +98,16 @@ async def try_acquire(db: AsyncSession, function: str, resource_id: int, node_id
             res = await db.execute(update(Assignment).where(*conds).values(**values))
             new_gen = gen
         elif owner is None or exp <= now:
+            if receiver not in (None, node_id) and transfer_expiry is not None and transfer_expiry > now:
+                return None
             owner_cond = Assignment.owner_node_id.is_(None) if owner is None else Assignment.owner_node_id == owner
             res = await db.execute(update(Assignment).where(
                 key, owner_cond, Assignment.generation == gen, Assignment.expires_at == exp,
+                or_(Assignment.transfer_node_id.is_(None), Assignment.transfer_node_id == node_id,
+                    Assignment.transfer_expires_at.is_(None), Assignment.transfer_expires_at <= now),
             ).values(owner_node_id=node_id, generation=gen + 1, expires_at=new_expiry,
-                     updated_at=now, holder=holder, motion_active=False))
+                     updated_at=now, holder=holder, motion_active=False,
+                     transfer_node_id=None, transfer_expires_at=None))
             new_gen = gen + 1
         else:
             return None  # held by someone else
@@ -133,11 +139,17 @@ async def renew(db: AsyncSession, lease: Lease, ttl: int, now: int, *, motion_ac
     return False
 
 
-async def release(db: AsyncSession, lease: Lease) -> None:
-    await db.execute(update(Assignment).where(
+async def release(db: AsyncSession, lease: Lease, *, now: int | None = None) -> None:
+    conds = [
         Assignment.function == lease.function, Assignment.resource_id == lease.resource_id,
         Assignment.owner_node_id == lease.owner, Assignment.generation == lease.generation,
-    ).values(owner_node_id=None, expires_at=0, holder=None, motion_active=False))
+    ]
+    if lease.holder is not None:
+        conds.append(Assignment.holder == lease.holder)
+    values = dict(owner_node_id=None, expires_at=0, holder=None, motion_active=False)
+    if now is not None:
+        values["updated_at"] = now
+    await db.execute(update(Assignment).where(*conds).values(**values))
     await db.commit()
 
 

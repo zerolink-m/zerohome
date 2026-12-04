@@ -270,10 +270,10 @@ async def test_invitation_duplicate_race_uses_specific_code(client, setup, monke
     original = invitations._invitation_exists
     checks = 0
 
-    async def stale_first_check(body, db):
+    async def stale_first_check(body, db, **kwargs):
         nonlocal checks
         checks += 1
-        return False if checks == 1 else await original(body, db)
+        return False if checks == 1 else await original(body, db, **kwargs)
 
     monkeypatch.setattr(invitations, "_invitation_exists", stale_first_check)
     body = inv_body(cam)

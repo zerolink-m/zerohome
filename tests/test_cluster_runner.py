@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.config import Settings, settings
 from app.db.base import Base
 from app.models.node import Assignment
+from app.models.runtime_config import NodeCapability
 from app.services.cluster import leases, runner as runner_mod
 from app.services.cluster.runner import ClusterFunction, ClusterRunner
 
@@ -114,6 +115,182 @@ async def test_two_nodes_split_fairly(sm):
     clock.t += 10
     await step(a, b)  # stable: nothing moves
     assert len(fa.running) == 3 and len(fb.running) == 2 and not fa.stops and not fb.stops
+
+
+async def test_late_peer_rebalances_ingest_and_motion_without_overlapping_workers(sm):
+    clock = Clock()
+    ingest_ids = set(range(1, 7))
+    motion_ids = set(range(1, 6))
+    ia, ma = Fake("ingest", ingest_ids), Fake("motion", motion_ids)
+    ib, mb = Fake("ingest", ingest_ids), Fake("motion", motion_ids)
+    a = make("a", sm, clock, [ia, ma], MOTION_DETECTION_ENABLED=True)
+    b = make("b", sm, clock, [ib, mb], MOTION_DETECTION_ENABLED=True)
+    await step(a)
+    assert ia.running == ingest_ids and ma.running == motion_ids
+
+    await step(b)
+    assert not ib.running and not mb.running
+    async with sm() as db:
+        assert all(row.transfer_node_id is None for row in await leases.list_assignments(db))
+
+    for _ in range(6):
+        clock.t += 10
+        await step(b)
+        assert ia.running.isdisjoint(ib.running) and ma.running.isdisjoint(mb.running)
+        await step(a)
+        assert ia.running.isdisjoint(ib.running) and ma.running.isdisjoint(mb.running)
+
+    assert len(ia.running) == len(ib.running) == 3
+    assert len(ma.running) == 3 and len(mb.running) == 2
+    assert ia.running | ib.running == ingest_ids
+    assert ma.running | mb.running == motion_ids
+    assert len(ia.stops) == 3 and len(ma.stops) == 2
+    assert not ib.stops and not mb.stops
+
+
+async def test_live_donor_renews_until_handoff_stop_is_confirmed(sm):
+    clock = Clock()
+    fa, fb = Fake("ingest", [1, 2]), Fake("ingest", [1, 2])
+    real_stop = fa.stop
+    fail_stop = True
+
+    async def failing_stop(cam_id):
+        if fail_stop:
+            raise RuntimeError("unconfirmed stop")
+        await real_stop(cam_id)
+
+    fa.stop = failing_stop
+    a, b = make("a", sm, clock, [fa]), make("b", sm, clock, [fb])
+    await step(a, b)
+    clock.t += 10
+    await step(b, a)
+    assert not fb.running
+    async with sm() as db:
+        row = next(row for row in await leases.list_assignments(db) if row.transfer_node_id == "b")
+        assert row.owner_node_id == "a"
+        expiry = row.expires_at
+
+    while clock.t <= expiry:
+        clock.t += 10
+        await step(b, a)
+        assert fa.running == {1, 2} and not fb.running
+        assert (await owners(sm))[row.resource_id] == "a"
+    async with sm() as db:
+        pending = await db.get(Assignment, row.id)
+        assert pending.expires_at > clock.t > expiry
+
+    fail_stop = False
+    await step(b, a, b)
+    assert row.resource_id in fb.running and row.resource_id not in fa.running
+
+
+async def test_ingest_does_not_start_after_lease_expires_during_media_preparation(sm):
+    clock = Clock()
+    before_start, ready = asyncio.Event(), asyncio.Event()
+
+    class SlowMedia:
+        async def on_acquired(self, cam_id):
+            before_start.set()
+            await ready.wait()
+
+    fa, fb = Fake("ingest", [1]), Fake("ingest", [1])
+    a, b = make("a", sm, clock, [fa]), make("b", sm, clock, [fb])
+    a.attach_media(SlowMedia())
+    await a._heartbeat()
+    await a.reconcile_once()
+    try:
+        await asyncio.wait_for(before_start.wait(), timeout=1)
+        clock.t += a._ttl
+        await step(b)
+        assert await owners(sm) == {1: "b"}
+    finally:
+        ready.set()
+        await a.drain()
+    assert fb.running == {1} and not fa.running
+
+
+async def test_survivor_reclaims_released_handoff_after_receiver_disappears(sm):
+    clock = Clock()
+    fa, fb = Fake("ingest", [1, 2]), Fake("ingest", [1, 2])
+    a, b = make("a", sm, clock, [fa]), make("b", sm, clock, [fb])
+    await step(a, b)
+    clock.t += 10
+    await step(b, a)
+    assert len(fa.running) == 1 and not fb.running
+    moved = fa.stops[0]
+    assert (await owners(sm))[moved] is None
+
+    for _ in range(3):
+        clock.t += 10
+        await step(a)
+    assert fa.running == {1, 2} and not fb.running
+    async with sm() as db:
+        row = next(row for row in await leases.list_assignments(db) if row.resource_id == moved)
+        assert row.owner_node_id == "a" and row.transfer_node_id is None and row.generation == 2
+
+
+async def test_concurrent_recipients_reserve_capacity_and_fail_over(sm):
+    clock = Clock()
+    ids = set(range(1, 7))
+    fa, fb, fc = (Fake("ingest", ids) for _ in range(3))
+    a, b, c = (make(node, sm, clock, [fake]) for node, fake in zip("abc", (fa, fb, fc)))
+    await step(a, b, c)
+    async with sm() as db:
+        db.add_all([
+            NodeCapability(node_id="b", capability="ingest", capacity=1),
+            NodeCapability(node_id="c", capability="ingest", capacity=2),
+        ])
+        await db.commit()
+    clock.t += 10
+    await step(a)
+    await asyncio.gather(step(b), step(c))
+    async with sm() as db:
+        reservations = [row for row in await leases.list_assignments(db) if row.transfer_node_id]
+        assert len(reservations) == 1
+    for _ in range(6):
+        clock.t += 10
+        await step(a)
+        await asyncio.gather(step(b), step(c))
+    assert (len(fa.running), len(fb.running), len(fc.running)) == (3, 1, 2)
+
+    for _ in range(4):
+        clock.t += 10
+        await asyncio.gather(step(b), step(c))
+    assert len(fb.running) == 1 and len(fc.running) == 2
+    assert fb.running.isdisjoint(fc.running)
+
+
+async def test_zero_capacity_drains_the_node_and_blocks_new_claims(sm):
+    clock = Clock()
+    fake = Fake("ingest", [1, 2])
+    node = make("a", sm, clock, [fake])
+    await step(node)
+    async with sm() as db:
+        db.add(NodeCapability(node_id="a", capability="ingest", capacity=0))
+        await db.commit()
+    for _ in range(3):
+        clock.t += 10
+        await step(node)
+    assert not fake.running and fake.stops == [2, 1]
+    assert await owners(sm) == {1: None, 2: None}
+
+
+async def test_lowered_capacity_is_enforced_with_a_peer_that_cannot_select_tasks(sm):
+    clock = Clock()
+    ids = {1, 2, 3, 4}
+    fa, fb = Fake("ingest", ids), Fake("ingest", ids)
+    a, b = make("a", sm, clock, [fa]), make("b", sm, clock, [fb])
+    await step(a)
+    b._functions[0].select = AsyncMock(side_effect=RuntimeError("selection failed"))
+    await step(b)
+    async with sm() as db:
+        db.add(NodeCapability(node_id="a", capability="ingest", capacity=1))
+        await db.commit()
+    for _ in range(3):
+        clock.t += 10
+        await step(b, a)
+    assert len(fa.running) == 1 and not fb.running
+    assert list((await owners(sm)).values()).count("a") == 1
 
 
 async def test_survivor_takes_over_after_death(sm):
@@ -607,6 +784,7 @@ class _ShiftSession:
             async def __aenter__(self):
                 if outer.shift:
                     outer.clock.t += outer.shift
+                    outer.shift = 0
                 self.inner = outer.sm()
                 return await self.inner.__aenter__()
 

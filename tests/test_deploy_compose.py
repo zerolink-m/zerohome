@@ -383,8 +383,14 @@ def _run_update(tmp_path, extra, command=None):
         **extra,
     }
     env.pop("ZEROHOME_IMAGE", None)
+    if command is None or str(command[0]) == str(ROOT / "control.sh"):
+        checkout = tmp_path / "checkout"
+        shutil.copytree(ROOT / "deploy", checkout / "deploy")
+        shutil.copytree(ROOT / "templates", checkout / "templates")
+        local_control = shutil.copy2(ROOT / "control.sh", checkout)
+        command = [local_control, *command[1:]] if command else ["bash", checkout / "deploy" / "update.sh"]
     result = subprocess.run(
-        command or ["bash", str(ROOT / "deploy" / "update.sh")],
+        command,
         env=env, capture_output=True, text=True,
     )
     calls = [json.loads(line) for line in log.read_text().splitlines()]
@@ -422,7 +428,7 @@ def test_control_follows_auto_update_journal_without_deploy_config(tmp_path):
 
 
 @pytest.mark.parametrize("command", ["join", "update"])
-def test_control_defaults_to_no_migrations_on_external_db(tmp_path, command):
+def test_control_preserves_standalone_external_migration_default(tmp_path, command):
     config = tmp_path / "deployment.conf"
     config.write_text("DB_HOST=shared-db\n")
     result, calls, commands = _run_update(
@@ -434,10 +440,10 @@ def test_control_defaults_to_no_migrations_on_external_db(tmp_path, command):
         call["args"][4].endswith("compose.external-db.yaml")
         for call in calls if call["args"][0] == "compose"
     )
-    assert [args for args in commands if args[0] == "run"] == [
-        ["run", "--rm", "--no-deps", "-e", "ZEROHOME_MIGRATE_WAIT=1", "migrate"],
-        ["run", "--rm", "-T", "--no-deps", "--pull", "never", "app", "alembic", "current", "--check-heads"],
-    ]
+    plan, apply = [args for args in commands if args[0] == "run"]
+    assert plan[-1] == "--update-plan"
+    assert apply[-2:] == ["--apply-update", "standalone"]
+    assert "ZEROHOME_MIGRATE=0" in apply
     assert not any(args[0] == "exec" for args in commands)
 
 
@@ -595,8 +601,6 @@ def test_update_external_db_branch_does_not_call_mysqldump():
     assert not any("exec -T db" in line or "mysqldump --protocol" in line for line in external_lines)
     assert any("deploy/backup.sh" in line for line in builtin_lines)
     assert "mysqldump --protocol" in (ROOT / "deploy" / "backup.sh").read_text()
-    follower = _if_bodies(source, 'if [[ "$migrate_role" == 0 ]]; then')[0]
-    assert not any("mysqldump" in line for line in follower)
 
 
 def test_update_external_db_does_not_dump_and_still_migrates(tmp_path):
@@ -611,14 +615,15 @@ def test_update_external_db_does_not_dump_and_still_migrates(tmp_path):
     assert not any(command[0] == "up" and command[-1] == "db" for command in commands)
     assert "refusing automatic backup" in result.stdout
     migrations = [command for command in commands if command[0] == "run"]
-    assert len(migrations) == 1
-    assert "ZEROHOME_MIGRATE_WAIT" not in " ".join(migrations[0])
+    assert len(migrations) == 2
+    assert migrations[0][-1] == "--update-plan"
+    assert migrations[1][-2:] == ["--apply-update", "standalone"]
     assert not list((tmp_path / "backups").glob("*.sql.gz"))
     app_up = next(command for command in commands if command[0] == "up" and command[-1] == "app")
-    assert commands.index(migrations[0]) < commands.index(app_up)
+    assert commands.index(migrations[1]) < commands.index(app_up)
 
 
-def test_update_follower_waits_and_does_not_migrate(tmp_path):
+def test_update_checks_schema_before_stopping_when_standalone_migration_is_disabled(tmp_path):
     result, calls, commands = _run_update(tmp_path, {
         "ZEROHOME_EXTERNAL_DB": "1",
         "ZEROHOME_MIGRATE": "0",
@@ -629,18 +634,118 @@ def test_update_follower_waits_and_does_not_migrate(tmp_path):
     assert not any(command[0] == "up" and command[-1] == "db" for command in commands)
     runs = [command for command in commands if command[0] == "run"]
     assert len(runs) == 2
-    assert "ZEROHOME_MIGRATE_WAIT=1" in runs[0]
-    assert runs[1][-4:] == ["app", "alembic", "current", "--check-heads"]
+    assert runs[0][-1] == "--update-plan"
+    assert runs[1][-2:] == ["--apply-update", "standalone"]
+    assert "ZEROHOME_MIGRATE=0" in runs[1]
     stop = next(i for i, command in enumerate(commands) if command[0] == "stop")
     assert commands.index(runs[0]) < commands.index(runs[1]) < stop
     app_up = next(i for i, command in enumerate(commands) if command[0] == "up" and command[-1] == "app")
     assert stop < app_up
 
 
-def test_follower_keeps_old_container_when_schema_check_fails(tmp_path):
+def test_standalone_keeps_old_container_when_schema_check_fails(tmp_path):
     result, _, commands = _run_update(tmp_path, {
         "ZEROHOME_EXTERNAL_DB": "1", "ZEROHOME_MIGRATE": "0", "TEST_MODE": "schema-mismatch",
     })
     assert result.returncode != 0
-    assert commands[-1][-4:] == ["app", "alembic", "current", "--check-heads"]
+    assert commands[-1][-2:] == ["--apply-update", "standalone"]
     assert not any(command[0] in ("stop", "up") for command in commands)
+
+
+def test_standalone_restores_running_app_if_database_mode_changes(tmp_path):
+    result, calls, commands = _run_update(tmp_path, {
+        "TEST_MODE": "database-mode-changed", "ZEROHOME_EXTERNAL_DB": "1",
+    })
+    assert result.returncode == migrate_locked.MODE_CHANGED_EXIT_STATUS
+    assert any(command[0] == "stop" for command in commands)
+    assert calls[-1]["args"] == ["start", "app-container"]
+
+
+@pytest.mark.parametrize("mode", ["updated", "migration-fail", "app-fail"])
+def test_cluster_migration_checks_online_app_before_stopping_it(tmp_path, mode):
+    result, calls, commands = _run_update(tmp_path, {
+        "TEST_MODE": mode,
+        "TEST_DATABASE_PLAN": "cluster-migrate",
+        "ZEROHOME_EXTERNAL_DB": "1",
+        "ZEROHOME_MIGRATE": "0",
+    })
+    plan, apply = [command for command in commands if command[0] == "run"]
+    assert plan[-1] == "--update-plan"
+    assert apply[-4:] == ["--apply-update", "cluster", "--local-version", "5.4.3"]
+    assert "--hold-for-app-start" in apply
+    assert "ZEROHOME_CLUSTER_MIGRATE=1" in apply
+    assert any(call["args"][:2] == ["exec", "app-container"] for call in calls)
+    if mode == "migration-fail":
+        assert result.returncode != 0
+        assert not any(command[0] in ("stop", "up") for command in commands)
+        assert not any(call["args"][0] == "cluster-ack" for call in calls)
+    else:
+        assert (result.returncode == 0) == (mode == "updated"), result.stderr
+        assert commands.index(apply) < next(i for i, command in enumerate(commands) if command[0] == "stop")
+        started = next(i for i, call in enumerate(calls)
+                       if call["args"][0] == "compose" and call["args"][5] == "up" and call["args"][-1] == "app")
+        ack = "cluster-started" if mode == "updated" else "cluster-start-failed"
+        assert calls[started + 1]["args"] == ["cluster-ack", ack]
+
+
+class SharedMigrationDatabase:
+    def __init__(self, *, cluster=True, versions=()):
+        self.cluster = cluster
+        self.versions = versions
+        self.revision = "48700_cluster_motion_control"
+        self.alive_window = None
+
+    def query_all(self, sql, params=()):
+        if "information_schema.tables" in sql:
+            return [("alembic_version",), ("global_settings",), ("nodes",)]
+        if "FROM global_settings" in sql:
+            return [("CLUSTER_ENABLED", json.dumps(self.cluster)), ("NODE_HEARTBEAT_INTERVAL_SECONDS", "17")]
+        if "FROM alembic_version" in sql:
+            return [(self.revision,)]
+        assert "FROM nodes" in sql
+        self.alive_window = params[0]
+        return self.versions
+
+
+def test_cluster_lock_holder_reuses_committed_upgrade_and_ignores_standalone_flag(monkeypatch):
+    database = SharedMigrationDatabase(versions=[("a", "5.4.3"), ("b", "5.4.3")])
+    target = migrate_locked._upgrade_needed((database.revision,))
+    upgrades = []
+
+    def upgrade():
+        upgrades.append(database.revision)
+        database.revision = target
+
+    monkeypatch.setattr(migrate_locked, "run_alembic_upgrade", upgrade)
+    monkeypatch.setenv("ZEROHOME_MIGRATE", "0")
+    monkeypatch.delenv("ZEROHOME_CLUSTER_MIGRATE", raising=False)
+    migrate_locked.update_schema(database, expected_mode="cluster", local_version="5.4.3")
+    database.versions = [("a", "5.4.3"), ("b", "5.4.4")]
+    monkeypatch.setenv("ZEROHOME_CLUSTER_MIGRATE", "0")
+    migrate_locked.update_schema(database, expected_mode="cluster", local_version="5.4.4")
+    assert upgrades == ["48700_cluster_motion_control"]
+    assert database.alive_window == 34
+
+
+@pytest.mark.parametrize("local_version, versions", [
+    ("5.4.3", [("a", "5.4.3"), ("b", "5.4.4")]),
+    ("5.4.3", [("b", "5.4.4")]),
+    ("", [("a", "5.4.3"), ("b", "5.4.4")]),
+])
+def test_cluster_gate_rejects_mixed_versions_and_reports_nodes_before_upgrade(monkeypatch, local_version, versions):
+    database = SharedMigrationDatabase(versions=versions)
+    monkeypatch.delenv("ZEROHOME_CLUSTER_MIGRATE", raising=False)
+    monkeypatch.setattr(migrate_locked, "run_alembic_upgrade", lambda: pytest.fail("unsafe upgrade"))
+    with pytest.raises(SystemExit, match=r"'b'='5\.4\.4'"):
+        migrate_locked.update_schema(database, expected_mode="cluster", local_version=local_version)
+
+
+def test_cluster_gate_rejects_disabled_or_unknown_schema_before_upgrade(monkeypatch):
+    database = SharedMigrationDatabase(versions=[("a", "5.4.3")])
+    monkeypatch.setattr(migrate_locked, "run_alembic_upgrade", lambda: pytest.fail("unsafe upgrade"))
+    monkeypatch.setenv("ZEROHOME_CLUSTER_MIGRATE", "0")
+    with pytest.raises(SystemExit, match="ZEROHOME_CLUSTER_MIGRATE=0"):
+        migrate_locked.update_schema(database, expected_mode="cluster")
+    database.revision = "unknown_newer"
+    with pytest.raises(SystemExit, match="Cannot upgrade schema.*unknown_newer"):
+        migrate_locked.update_schema(database, expected_mode="cluster")

@@ -50,3 +50,15 @@ class Assignment(Base):
     # process does not match, so it cannot renew or adopt the row until it expires.
     holder: Mapped[str | None] = mapped_column(String(64), nullable=True)
     motion_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    # A handoff reservation belongs to this generation until the next acquire.
+    transfer_node_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    transfer_expires_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
+class CameraAssignmentLock(Base):
+    """Rows used to serialize short assignment transactions between peers."""
+
+    __tablename__ = "camera_assignment_locks"
+
+    function: Mapped[str] = mapped_column(String(32), primary_key=True)
+    sequence: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)

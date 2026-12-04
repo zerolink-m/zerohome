@@ -156,13 +156,17 @@ Every node uses the external file and the same writable database. Replication is
 
 After first startup, configure cluster mode and that node's own `NODE_ADDRESS` (`host`, `host:port` or `[ipv6]:port`) in the DB. The identity is generated and persisted in that node's dedicated named volume. Set the shared `CLUSTER_SECRET` in DB configuration when the media listener is not loopback; it authenticates the handshake but does not encrypt. Publish the fMP4 port for the other nodes and the HTTP port for clients. Neither Compose file opens 4700. Give each node its own cache volume. Do not share one.
 
-Exactly one node migrates. On that node leave `ZEROHOME_MIGRATE` unset or set it to `1`, with `ZEROHOME_EXTERNAL_DB=1`. On every other node:
+After shared `CLUSTER_ENABLED` is active, use the same updater command on every node:
 
 ```sh
-ZEROHOME_EXTERNAL_DB=1 ZEROHOME_MIGRATE=0 sudo -E ./deploy/update.sh
+ZEROHOME_EXTERNAL_DB=1 sudo -E ./deploy/update.sh
 ```
 
-Followers wait for `zerohome_migrate` to become free. Before stopping the running app container, each follower uses the incoming image to verify that the database is at its Alembic head. Start followers after the migrating node has taken the lock or completed the migration. Raise `MIGRATE_LOCK_TIMEOUT_SECONDS` if a migration can still be running when followers start waiting. The lock is one database session held for the whole `alembic upgrade head`, then released. Do not enable `zerohome-update.timer` on more than one host.
+Every updater can acquire the shared MySQL lock `zerohome_migrate`. Under the lock it reads the database revision and the head from the incoming image. When an upgrade is required, the lock holder checks that nodes with a recent heartbeat run the same application version as its running container. A joining node with no running container checks that the online nodes agree with each other. A version mismatch defers the update and reports the online nodes and their versions. The lock holder applies the upgrade before stopping its own app container and keeps the lock until the replacement passes the local health check. Other updaters check the revision again under the lock and reuse the migration already applied by their peer. All updaters can use the timer once every host uses this update flow and shared database backups are handled externally.
+
+`ZEROHOME_CLUSTER_MIGRATE` defaults to `1`. To disable automatic cluster migrations, set `ZEROHOME_CLUSTER_MIGRATE=0` in the updater environment on every cluster host. Container updates can continue once the shared database has the image's target revision. `ZEROHOME_MIGRATE` applies only when shared `CLUSTER_ENABLED` is off, including standalone installations with an external database. A cluster's existing `ZEROHOME_MIGRATE=0` does not affect cluster updates.
+
+Automatic cluster updates assume the schema change is compatible with the applications still running during a rolling update. For a migration that requires downtime, stop the old applications during a maintenance window before applying it. Update the host-side deployment checkouts and scripts on every node before the first automatic cluster rollout. Pulling a release image does not replace the script that systemd runs on the host.
 
 ## Automatic stable updates (opt-in)
 
@@ -286,7 +290,13 @@ The values in this table live in the database, not in the application `.env`. Ea
 
 ### Multi-node mode (experimental)
 
-With `CLUSTER_ENABLED=true` a node no longer starts ingest and motion detection for every camera at startup. Instead it registers itself in the shared database (`nodes` table, refreshed every `NODE_HEARTBEAT_INTERVAL_SECONDS`) and, every `LEASE_RENEW_INTERVAL_SECONDS`, renews or acquires per-camera leases (`assignments` table) for `ingest` and `motion`. Local work for a camera runs only while the node holds its lease. Cameras are split between live nodes whose global setting and matching node capability are enabled; if a node dies, its leases expire after `LEASE_TTL_SECONDS` and another eligible node takes its cameras over. A node that cannot reach the database for `LEASE_TTL_SECONDS - LEASE_RENEW_INTERVAL_SECONDS` stops its per-camera work on its own and resumes after the database is back. Already owned cameras are not rebalanced when a node joins later. With `CLUSTER_ENABLED=false` (default) a node starts only the workers enabled both globally and for that node.
+Before creating connection invitations, apply migration `48900_connection_invitations` and update every API replica. Earlier application versions can still read existing camera and switch invitations after the migration, but they cannot read rows of the new invitation type.
+
+With `CLUSTER_ENABLED=true` each node registers in the shared database (`nodes` table, refreshed every `NODE_HEARTBEAT_INTERVAL_SECONDS`). Every `LEASE_RENEW_INTERVAL_SECONDS` it renews or acquires per-camera leases (`assignments` table) for `ingest` and `motion`. Local work for a camera runs only while its node holds the lease. If a node dies, its leases expire after `LEASE_TTL_SECONDS` and another eligible node can take its cameras. A node that cannot reach the database for `LEASE_TTL_SECONDS - LEASE_RENEW_INTERVAL_SECONDS` stops its per-camera work on its own. With `CLUSTER_ENABLED=false` (default) the node starts the workers enabled both globally and for that node.
+
+Live nodes with the matching capability balance the number of cameras separately for `ingest` and `motion`. A peer can request a transfer after its first heartbeat following registration. Only one handoff reservation per function is active at a time. The old owner renews its lease until its worker stops and then releases it for the receiving peer. Reservations expire automatically. Apply the database migration and update all cluster nodes to enable this behavior across the cluster.
+
+The `capacity` value on each node capability limits camera assignments for that function. `null` leaves the node unlimited, and `0` prevents it from taking camera assignments. Reconciliation applies a new limit to acquisitions and drains existing surplus one task at a time. For failover, the surviving nodes need enough combined capacity for the desired camera set. The cluster status reports `capacity_exhausted` for unowned camera tasks when all eligible nodes are at their limits.
 
 Requirements for every node:
 

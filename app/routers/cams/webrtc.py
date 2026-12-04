@@ -11,7 +11,9 @@ from app.core.errors import AppError
 from app.services import stats_collector, ufanet_live, webrtc_manager
 from app.services.cluster.identity import worker_enabled
 
-from app.routers.cams._common import _get_cam_for_access, router
+from app.routers.cams._common import (
+    _connection_viewer, _get_cam_for_access, _wait_until_view_access_ends, router,
+)
 
 
 
@@ -56,7 +58,7 @@ async def webrtc_stream(
         raw = extract_token_flexible(None, token)
         ctx = await authorize_device_token(raw, "cams", "stream", id, db,
                                            websocket.headers.get("user-agent", ""))
-        cam = await _get_cam_for_access(id, ctx, db)
+        cam = await _get_cam_for_access(id, ctx, db, allow_connection=True)
     except AppError as e:
         print(f"[WebRTC] Access denied: {e}")
         await websocket.close(code=1008, reason="Нет доступа к камере")
@@ -79,7 +81,6 @@ async def webrtc_stream(
 
     print(f"[WebRTC] Camera found: {cam.name} ({cam.addr}:{cam.port})")
 
-    # Existing sessions intentionally keep the authorization granted at connection time.
     await websocket.accept()
     print(f"[WebRTC] WebSocket accepted")
 
@@ -94,6 +95,17 @@ async def webrtc_stream(
         ended.set()
     print(f"[WebRTC] Session ID: {session_id}")
 
+    viewer = _connection_viewer(cam, ctx)
+    revoked = False
+    handler = asyncio.current_task()
+
+    async def watch_access():
+        nonlocal revoked
+        await _wait_until_view_access_ends(cam.id, viewer)
+        revoked = True
+        handler.cancel()
+
+    access_task = asyncio.create_task(watch_access()) if viewer is not None else None
     relay = None
     stats_collector.record_stream_active("webrtc")
     try:
@@ -164,6 +176,9 @@ async def webrtc_stream(
                 print(f"[WebRTC] Unknown message type: {msg_type}")
                 await websocket.send_json({"type": "error", "message": f"Неизвестный тип сообщения: {msg_type}"})
 
+    except asyncio.CancelledError:
+        if not revoked:
+            raise
     except Exception as exc:
         if cloud:
             # The upstream exception may include the provider URL or credentials.
@@ -178,6 +193,9 @@ async def webrtc_stream(
             import traceback
             traceback.print_exc()
     finally:
+        if access_task is not None:
+            access_task.cancel()
+            await asyncio.gather(access_task, return_exceptions=True)
         stats_collector.record_stream_inactive("webrtc")
         print(f"[WebRTC] Closing session {session_id}")
         try:
@@ -186,7 +204,10 @@ async def webrtc_stream(
             if relay is not None:
                 await relay.close()
         try:
-            await websocket.close()
+            if revoked:
+                await websocket.close(code=1008, reason="Доступ к камере отозван")
+            else:
+                await websocket.close()
             print(f"[WebRTC] WebSocket closed")
         except Exception as e:
             print(f"[WebRTC] Error closing WebSocket: {e}")

@@ -1,3 +1,5 @@
+import asyncio
+import logging
 import time
 import uuid
 from urllib.parse import quote
@@ -23,6 +25,7 @@ from app.core.errors import AppError
 from app.core.introspection import declare
 from app.core.rate_limit import PointBudget, rate_limit
 from app.core.security import TokenPayload
+from app.db import session as db_session
 from app.db.session import get_db
 from app.deps.auth import AccessContext, require_access, require_access_qs, resolve_record_access, resolve_stream_access
 from app.deps.request_body import read_envelope, single_body
@@ -43,8 +46,12 @@ from app.schemas.cams import (
 from app.schemas.ptz import PTZCommandIn, PTZPositionOut
 from app.schemas.recording import RecordingOut
 from app.services import onvif_client, push, recordings, snapshot, stream_manager, hls_manager, webrtc_manager
+from app.services.connection_access import camera_connection_access
 
 router = APIRouter(prefix="/v1/cams", tags=["cams"])
+logger = logging.getLogger(__name__)
+_VIEWER_RECHECK_SECONDS = 5
+_VIEWER_QUERY_TIMEOUT_SECONDS = 5
 
 
 def single_body_for_route(key, schema):
@@ -97,7 +104,7 @@ def _invitation_exists_clause(payload: TokenPayload):
     )
 
 
-def _visibility_where(payload: TokenPayload):
+def _visibility_where(payload: TokenPayload, *, allow_connection: bool = False):
     available = or_(Cam.connection_resource_id.is_(None), exists(
         select(ConnectionResource.id).join(Connection, Connection.id == ConnectionResource.connection_id).where(
             ConnectionResource.id == Cam.connection_resource_id,
@@ -106,9 +113,12 @@ def _visibility_where(payload: TokenPayload):
     ))
     if payload.role == "admin":
         return available
+    invitation = _invitation_exists_clause(payload)
+    if allow_connection:
+        invitation = or_(invitation, camera_connection_access(payload.uid))
     return and_(available, or_(
         Cam.ownuser == payload.uid,
-        and_(Cam.enabled == 1, _invitation_exists_clause(payload)),
+        and_(Cam.enabled == 1, invitation),
     ))
 
 
@@ -164,9 +174,11 @@ def _serialize(cam: Cam, payload: TokenPayload) -> dict:
     ).model_dump()
 
 
-async def _get_visible_cam(id: int, payload: TokenPayload, db: AsyncSession) -> Cam:
+async def _get_visible_cam(
+    id: int, payload: TokenPayload, db: AsyncSession, *, allow_connection: bool = False,
+) -> Cam:
     stmt = select(Cam).where(Cam.id == id)
-    condition = _visibility_where(payload)
+    condition = _visibility_where(payload, allow_connection=allow_connection)
     if condition is not None:
         stmt = stmt.where(condition)
     cam = (await db.execute(stmt)).scalar_one_or_none()
@@ -175,11 +187,13 @@ async def _get_visible_cam(id: int, payload: TokenPayload, db: AsyncSession) -> 
     return cam
 
 
-async def _get_cam_for_access(id: int, ctx: AccessContext, db: AsyncSession) -> Cam:
+async def _get_cam_for_access(
+    id: int, ctx: AccessContext, db: AsyncSession, *, allow_connection: bool = False,
+) -> Cam:
     """Normal-token access is still subject to ownership/invitation visibility;
     a share token already proves scoped access to this exact cam, so it skips that check."""
     if ctx.payload is not None:
-        return await _get_visible_cam(id, ctx.payload, db)
+        return await _get_visible_cam(id, ctx.payload, db, allow_connection=allow_connection)
     cam = (await db.execute(select(Cam).where(Cam.id == id, or_(
         Cam.connection_resource_id.is_(None), exists(
             select(ConnectionResource.id).join(Connection, Connection.id == ConnectionResource.connection_id).where(
@@ -191,6 +205,26 @@ async def _get_cam_for_access(id: int, ctx: AccessContext, db: AsyncSession) -> 
     if cam is None:
         raise AppError(OBJECT_NOT_FOUND, "Camera not found")
     return cam
+
+
+def _connection_viewer(cam: Cam, ctx: AccessContext) -> TokenPayload | None:
+    if cam.connection_resource_id is not None and ctx.payload is not None and not _can_manage(cam, ctx.payload):
+        return ctx.payload
+    return None
+
+
+async def _wait_until_view_access_ends(cam_id: int, payload: TokenPayload) -> None:
+    """Revalidate a long-lived guest stream after an invitation or connection changes."""
+    stmt = select(Cam.id).where(Cam.id == cam_id, _visibility_where(payload, allow_connection=True))
+    while True:
+        await asyncio.sleep(_VIEWER_RECHECK_SECONDS)
+        try:
+            async with asyncio.timeout(_VIEWER_QUERY_TIMEOUT_SECONDS), db_session.AsyncSessionLocal() as db:
+                if await db.scalar(stmt) is None:
+                    return
+        except Exception:
+            logger.warning("Cannot revalidate live access to camera %s", cam_id, exc_info=True)
+            return
 
 
 _NO_CACHE_HEADERS = {

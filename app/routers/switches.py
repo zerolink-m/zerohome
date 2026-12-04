@@ -41,6 +41,7 @@ from app.schemas.switch import (
     SwitchStateOut,
 )
 from app.services import custom_switch_http, notify_queue, switch_client
+from app.services.connection_access import switch_connection_access
 
 router = APIRouter(prefix="/v1/switches", tags=["switches"])
 
@@ -79,7 +80,7 @@ def _invitation_exists_clause(payload: TokenPayload):
     )
 
 
-def _visibility_where(payload: TokenPayload):
+def _visibility_where(payload: TokenPayload, *, allow_connection: bool = False):
     available = or_(Switch.control_proto.is_(None), Switch.control_proto != "ufanet-smart-home", exists(
         select(ConnectionResource.id).join(Connection, Connection.id == ConnectionResource.connection_id).where(
             ConnectionResource.connection_id == Switch.connection_id,
@@ -90,9 +91,12 @@ def _visibility_where(payload: TokenPayload):
     ))
     if payload.role == "admin":
         return available
+    invitation = _invitation_exists_clause(payload)
+    if allow_connection:
+        invitation = or_(invitation, switch_connection_access(payload.uid))
     return and_(available, or_(
         Switch.ownuser == payload.uid,
-        and_(Switch.enabled == 1, _invitation_exists_clause(payload)),
+        and_(Switch.enabled == 1, invitation),
     ))
 
 
@@ -127,9 +131,11 @@ def _serialize(switch: Switch, payload: TokenPayload) -> dict:
     ).model_dump()
 
 
-async def _get_visible_switch(id: int, payload: TokenPayload, db: AsyncSession) -> Switch:
+async def _get_visible_switch(
+    id: int, payload: TokenPayload, db: AsyncSession, *, allow_connection: bool = False,
+) -> Switch:
     stmt = select(Switch).where(Switch.id == id)
-    condition = _visibility_where(payload)
+    condition = _visibility_where(payload, allow_connection=allow_connection)
     if condition is not None:
         stmt = stmt.where(condition)
     switch = (await db.execute(stmt)).scalar_one_or_none()
@@ -138,9 +144,11 @@ async def _get_visible_switch(id: int, payload: TokenPayload, db: AsyncSession) 
     return switch
 
 
-async def _get_switch_for_access(id: int, ctx: AccessContext, db: AsyncSession) -> Switch:
+async def _get_switch_for_access(
+    id: int, ctx: AccessContext, db: AsyncSession, *, allow_connection: bool = False,
+) -> Switch:
     if ctx.payload is not None:
-        return await _get_visible_switch(id, ctx.payload, db)
+        return await _get_visible_switch(id, ctx.payload, db, allow_connection=allow_connection)
     switch = await db.get(Switch, id)
     if switch is None:
         raise AppError(OBJECT_NOT_FOUND, "Устройство не найдено")
@@ -167,7 +175,7 @@ declare(_partial_option, "bulk", "partial", max_bulk=MAX_BULK)
 
 async def _with_children(sw_dict: dict, switch: Switch, payload: TokenPayload, db: AsyncSession) -> dict:
     if switch.is_master == 1:
-        condition = _visibility_where(payload)
+        condition = _visibility_where(payload, allow_connection=True)
         children_stmt = select(Switch).where(Switch.parent == switch.id)
         if condition is not None:
             children_stmt = children_stmt.where(condition)
@@ -263,7 +271,7 @@ async def list_switches(
     db: AsyncSession = Depends(get_db),
 ):
     stmt = select(Switch).where(Switch.parent.is_(None))
-    condition = _visibility_where(payload)
+    condition = _visibility_where(payload, allow_connection=True)
     if condition is not None:
         stmt = stmt.where(condition)
 
@@ -302,7 +310,7 @@ async def get_switches_bulk(
     id_list = parse_ids(ids, MAX_BULK)
     items = []
     for sid in id_list:
-        switch = await _get_visible_switch(sid, payload, db)
+        switch = await _get_visible_switch(sid, payload, db, allow_connection=True)
         items.append(await _with_children(_serialize(switch, payload), switch, payload, db))
     return bulk_listing("switches", items, requested=len(id_list))
 
@@ -312,7 +320,7 @@ declare(get_switches_bulk, "bulk")
 
 @router.get("/{switch_id}", dependencies=[Depends(rate_limit("switches_read", capacity=60, per_minute=60))])
 async def get_switch(switch_id: int, payload: TokenPayload = Depends(require_access), db: AsyncSession = Depends(get_db)):
-    switch = await _get_visible_switch(switch_id, payload, db)
+    switch = await _get_visible_switch(switch_id, payload, db, allow_connection=True)
     return single("switch", await _with_children(_serialize(switch, payload), switch, payload, db))
 
 
@@ -581,7 +589,7 @@ async def get_switch_state(
     ctx: AccessContext = Depends(resolve_device_use_access),
     db: AsyncSession = Depends(get_db),
 ):
-    switch = await _get_switch_for_access(id, ctx, db)
+    switch = await _get_switch_for_access(id, ctx, db, allow_connection=True)
     if switch.control_proto == "ufanet-smart-home":
         raise AppError(VALIDATION_ERROR, "СКУД не поддерживает получение состояния")
     return single("state", SwitchStateOut(state=switch.state, state_updated_at=switch.state_updated_at).model_dump())

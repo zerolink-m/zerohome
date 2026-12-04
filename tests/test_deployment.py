@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -85,6 +86,8 @@ elif args[0] == "inspect":
         print("true")
     else:
         print("healthy" if "State" in args[2] else ("new-image" if mode == "unchanged" else "old-image"))
+elif args[0] == "exec":
+    print("5.4.3")
 elif args[0] == "compose":
     args = args[5:]
     if args[0] == "config":
@@ -94,9 +97,20 @@ elif args[0] == "compose":
     elif args[0] == "exec":
         if mode == "backup-fail": sys.exit(1)
         print("-- test database backup")
-    elif args[0] == "run" and mode == "migration-fail":
-        sys.exit(1)
-    elif args[0] == "run" and mode == "schema-mismatch" and "--check-heads" in args:
+    elif args[0] == "run":
+        if "--update-plan" in args:
+            print(os.environ.get("TEST_DATABASE_PLAN", "standalone-migrate"))
+        elif mode in ("migration-fail", "schema-mismatch"):
+            sys.exit(1)
+        elif mode == "database-mode-changed":
+            sys.exit(3)
+        elif "--hold-for-app-start" in args:
+            print("cluster-start-ready", flush=True)
+            reply = sys.stdin.readline().strip()
+            with open(os.environ["CALL_LOG"], "a") as stream:
+                stream.write(json.dumps({"args": ["cluster-ack", reply]}) + "\n")
+            sys.exit(0 if reply == "cluster-started" else 1)
+    elif args[0] == "up" and args[-1] == "app" and mode == "app-fail":
         sys.exit(1)
 '''
 
@@ -112,7 +126,10 @@ def test_update_orders_backup_migration_and_app_and_never_updates_mysql(tmp_path
            "CALL_LOG": str(log), "TEST_MODE": mode,
            "ZEROHOME_BACKUP_DIR": str(backup_dir)}
     env.pop("ZEROHOME_IMAGE", None)
-    result = subprocess.run(["bash", str(ROOT / "deploy/update.sh")], env=env,
+    checkout = tmp_path / "checkout"
+    shutil.copytree(ROOT / "deploy", checkout / "deploy")
+    shutil.copytree(ROOT / "templates", checkout / "templates")
+    result = subprocess.run(["bash", str(checkout / "deploy/update.sh")], env=env,
                             capture_output=True, text=True)
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     commands = [c["args"][5:] for c in calls if c["args"][0] == "compose"]
@@ -127,7 +144,7 @@ def test_update_orders_backup_migration_and_app_and_never_updates_mysql(tmp_path
     db_up = next(c for c in commands if c[0] == "up" and c[-1] == "db")
     assert "--no-recreate" in db_up and db_up[db_up.index("--pull") + 1] == "never"
     app_up = [c for c in commands if c[0] == "up" and c[-1] == "app"]
-    migrations = [i for i, c in enumerate(commands) if c[0] == "run"]
+    migrations = [i for i, c in enumerate(commands) if "--apply-update" in c]
     if mode == "backup-fail":
         assert not migrations and not app_up and result.returncode != 0
         assert not list(backup_dir.glob("*.sql.gz"))

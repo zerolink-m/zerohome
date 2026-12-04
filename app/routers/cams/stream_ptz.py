@@ -23,7 +23,9 @@ from app.schemas.cams import CamOnvifPatch
 from app.schemas.ptz import PTZCommandIn, PTZPositionOut
 from app.services import onvif_client, snapshot, stats_collector, stream_manager, ufanet_live, ufanet_media
 
-from app.routers.cams._common import _get_cam_for_access, router, single_body_for_route
+from app.routers.cams._common import (
+    _connection_viewer, _get_cam_for_access, _wait_until_view_access_ends, router, single_body_for_route,
+)
 
 
 
@@ -32,9 +34,34 @@ STREAM_OPEN_COST = 10
 STREAM_ATTACH_COST = 3
 
 
+async def _guest_chunks(queue, cam_id: int, viewer: TokenPayload):
+    revocation = asyncio.create_task(_wait_until_view_access_ends(cam_id, viewer))
+    next_chunk = None
+    async with aclosing(stream_manager.iter_queue(queue)) as chunks:
+        try:
+            while not revocation.done():
+                next_chunk = asyncio.create_task(anext(chunks))
+                await asyncio.wait((revocation, next_chunk), return_when=asyncio.FIRST_COMPLETED)
+                if revocation.done():
+                    return
+                try:
+                    chunk = next_chunk.result()
+                except StopAsyncIteration:
+                    return
+                next_chunk = None
+                yield chunk
+        finally:
+            tasks = [task for task in (revocation, next_chunk) if task is not None]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 class _LiveStreamResponse(StreamingResponse):
-    def __init__(self, cam_id, session, queue):
-        super().__init__(stream_manager.iter_queue(queue), media_type="video/mp4")
+    def __init__(self, cam_id, session, queue, viewer: TokenPayload | None = None):
+        chunks = stream_manager.iter_queue(queue) if viewer is None else _guest_chunks(queue, cam_id, viewer)
+        headers = None if viewer is None else {"Cache-Control": "no-store"}
+        super().__init__(chunks, media_type="video/mp4", headers=headers)
         self._cam_id, self._session, self._queue = cam_id, session, queue
 
     async def __call__(self, scope, receive, send):
@@ -64,7 +91,7 @@ async def stream_cam(
     ctx: AccessContext = Depends(resolve_stream_access),
     db: AsyncSession = Depends(get_db),
 ):
-    cam = await _get_cam_for_access(id, ctx, db)
+    cam = await _get_cam_for_access(id, ctx, db, allow_connection=True)
 
     cloud = cam.connection_resource_id is not None
     cost = STREAM_ATTACH_COST if await stream_manager.has_active_session(cam.id) else STREAM_OPEN_COST
@@ -83,8 +110,7 @@ async def stream_cam(
             raise AppError(SERVER_ERROR, str(exc)) from exc
         raise
 
-    # Existing streams intentionally keep the access granted when they were opened.
-    return _LiveStreamResponse(cam.id, session, queue)
+    return _LiveStreamResponse(cam.id, session, queue, _connection_viewer(cam, ctx))
 
 
 @router.get("/{id}/ptz", dependencies=[Depends(rate_limit("cams_read", capacity=60, per_minute=60))])
@@ -126,7 +152,7 @@ async def get_live_snapshot(
     db: AsyncSession = Depends(get_db),
 ):
     """Get live snapshot from camera (ONVIF or RTSP fallback)."""
-    cam = await _get_cam_for_access(id, ctx, db)
+    cam = await _get_cam_for_access(id, ctx, db, allow_connection=True)
 
     try:
         if cam.connection_resource_id is not None:

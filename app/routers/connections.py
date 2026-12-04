@@ -19,7 +19,7 @@ import time
 from cursedapi.filtering import FilterField
 from cursedapi.sqlalchemy import SQLAlchemyBackend
 from fastapi import APIRouter, Depends, Request
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.codes import (
@@ -49,6 +49,7 @@ from app.models.invitation import Invitation
 from app.models.sharing import Sharing
 from app.models.switch import Switch
 from app.schemas.connection import (
+    TUYA_ENDPOINTS,
     ConnectionCreate,
     ConnectionOut,
     ConnectionPatch,
@@ -57,6 +58,7 @@ from app.schemas.connection import (
     redact_meta,
 )
 from app.services import connection_sync, tuya_client_pool, tuya_events
+from app.services.connection_access import accepted_connection_invitation, remove_connection_invitations
 
 router = APIRouter(prefix="/v1/connections", tags=["connections"])
 
@@ -96,30 +98,31 @@ def _single_body(key, schema):
 
 
 def _visibility_where(payload: TokenPayload):
-    """Admins see every connection; regular users only their own. Kept as a
-    helper (mirrors the pattern in cams/switches routers) so future roles
-    can be added without touching every query site."""
     if payload.role == "admin":
         return None
-    return Connection.uid == payload.uid
+    return or_(
+        Connection.uid == payload.uid,
+        and_(Connection.enabled == 1, accepted_connection_invitation(Connection.id, payload.uid).exists()),
+    )
 
 
 def _can_manage(conn: Connection, payload: TokenPayload) -> bool:
     return payload.role == "admin" or conn.uid == payload.uid
 
 
-def _serialize(conn: Connection) -> dict:
+def _serialize(conn: Connection, payload: TokenPayload | None = None) -> dict:
+    manage = payload is None or _can_manage(conn, payload)
     return ConnectionOut(
         id=conn.id,
         uid=conn.uid,
         provider=conn.provider,
         name=conn.name,
-        meta=redact_meta(conn.provider, conn.meta or {}),
+        meta=redact_meta(conn.provider, conn.meta or {}) if manage else {},
         enabled=conn.enabled,
         status=conn.status,
         last_checked_at=conn.last_checked_at,
         last_synced_at=conn.last_synced_at,
-        last_sync_error=conn.last_sync_error,
+        last_sync_error=conn.last_sync_error if manage else None,
         added_at=conn.added_at,
         updated_at=conn.updated_at,
     ).model_dump()
@@ -240,6 +243,21 @@ def _apply_patch(conn: Connection, fields: dict, payload: TokenPayload) -> tuple
     return changed, should_resync, old_meta
 
 
+def _provider_account(provider: str, meta: dict) -> tuple:
+    if provider == "ufanet-smart-home":
+        return (meta.get("contract"),)
+    endpoint = meta.get("endpoint")
+    return (meta.get("access_id"), TUYA_ENDPOINTS.get(endpoint, endpoint), meta.get("tuya_uid"))
+
+
+async def _apply_access_changes(conn: Connection, old_meta: dict, resync: bool, db: AsyncSession) -> None:
+    rebound = _provider_account(conn.provider, old_meta) != _provider_account(conn.provider, conn.meta or {})
+    if rebound:
+        await remove_connection_invitations(db, conn.id)
+    if rebound or (resync and conn.provider == "ufanet-smart-home"):
+        await _delete_connection_devices(conn, db, remove_switches=rebound)
+
+
 async def _evict_pool(old_meta: dict, new_meta: dict | None) -> None:
     """Close the old client when this connection replaces its credentials."""
     if new_meta is None:
@@ -259,11 +277,12 @@ async def _delete_conn_row(conn: Connection, payload: TokenPayload, db: AsyncSes
     key = (del_meta.get("access_id"), del_meta.get("endpoint"), del_meta.get("access_secret"))
 
     await _delete_connection_devices(conn, db)
+    await remove_connection_invitations(db, conn.id)
     await db.delete(conn)
     return key
 
 
-async def _delete_connection_devices(conn: Connection, db: AsyncSession) -> None:
+async def _delete_connection_devices(conn: Connection, db: AsyncSession, *, remove_switches: bool = False) -> None:
     # Polymorphic invitations/sharings do not cascade with device deletion.
     auto_switch_ids = (
         await db.execute(
@@ -296,7 +315,7 @@ async def _delete_connection_devices(conn: Connection, db: AsyncSession) -> None
         await db.execute(Sharing.__table__.delete().where(
             Sharing.device_type == "cams", Sharing.device_id.in_(camera_ids)))
 
-    if auto_switch_ids and conn.provider == "ufanet-smart-home":
+    if auto_switch_ids and (remove_switches or conn.provider == "ufanet-smart-home"):
         await db.execute(Switch.__table__.delete().where(Switch.id.in_(auto_switch_ids)))
     if camera_ids:
         await db.execute(Cam.__table__.delete().where(Cam.id.in_(camera_ids)))
@@ -332,11 +351,11 @@ def register_connection_list(api):
 
     @connections.hook("after_list")
     def redact_connection_secrets(ctx, rows):
-        return [_serialize(connection) for connection in rows]
+        return [_serialize(connection, ctx.principal) for connection in rows]
 
     describe_generated_route(
         api, _LIST_PATH, "GET", summary="Список подключений",
-        description="Обычный пользователь видит только собственные подключения. Секреты провайдера не возвращаются.",
+        description="Показывает собственные подключения и доступные по принятым приглашениям. Приглашённый видит подключение без реквизитов и ошибок провайдера.",
         query_schema=ListQueryContract, responses=_CONNECTION_DOC.list_responses(),
     )
     declare_generated_route(
@@ -356,7 +375,7 @@ async def get_connections_bulk(
     db: AsyncSession = Depends(get_db),
 ):
     id_list = parse_ids(ids, MAX_BULK)
-    items = [_serialize(await _get_visible_connection(i, payload, db)) for i in id_list]
+    items = [_serialize(await _get_visible_connection(i, payload, db), payload) for i in id_list]
     return bulk_listing("connections", items, requested=len(id_list))
 
 
@@ -374,7 +393,7 @@ async def get_connection(
     db: AsyncSession = Depends(get_db),
 ):
     conn = await _get_visible_connection(connection_id, payload, db)
-    return single("connection", _serialize(conn))
+    return single("connection", _serialize(conn, payload))
 
 
 # --- create --------------------------------------------------------------------
@@ -456,8 +475,7 @@ async def patch_connections_bulk(
             conn = await _get_visible_connection(cid, payload, db, for_update=True)
             fields = item.obj.model_dump(exclude_unset=True)
             _, resync, old_meta = _apply_patch(conn, fields, payload)
-            if resync and conn.provider == "ufanet-smart-home":
-                await _delete_connection_devices(conn, db)
+            await _apply_access_changes(conn, old_meta, resync, db)
         except AppError as exc:
             if not body.partial_allowed:
                 await db.rollback()
@@ -495,8 +513,7 @@ async def patch_connection(
     conn = await _get_visible_connection(connection_id, payload, db, for_update=True)
     fields = body.obj.model_dump(exclude_unset=True)
     changed, should_resync, old_meta = _apply_patch(conn, fields, payload)
-    if should_resync and conn.provider == "ufanet-smart-home":
-        await _delete_connection_devices(conn, db)
+    await _apply_access_changes(conn, old_meta, should_resync, db)
     await db.commit()
 
     tuya_events.request_refresh()

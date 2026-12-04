@@ -39,6 +39,7 @@ class _Worker:
         self.target = target
         self.task: asyncio.Task | None = None
         self.proc: asyncio.subprocess.Process | None = None
+        self.stopping_proc: asyncio.subprocess.Process | None = None
         self.pid: int | None = None
         self.start_time: int | None = None
         self.tag: str = ""
@@ -129,17 +130,26 @@ class IngestSupervisor:
         worker.restart_event.set()
         return True
 
-    async def stop(self, cam_id: int, timeout: float | None = None) -> None:
+    async def stop(self, cam_id: int, timeout: float | None = None, *, confirm: bool = False) -> None:
         async with self._lock:
-            worker = self._workers.pop(cam_id, None)
-        if worker is not None:
-            await self._stop_worker(worker, timeout)
+            worker = self._workers.get(cam_id) if confirm else self._workers.pop(cam_id, None)
+        if worker is None:
+            return
+        if confirm and worker.proc is not None:
+            worker.stopping_proc = worker.proc
+        await self._stop_worker(worker, timeout, confirm=confirm)
+        if confirm:
+            async with self._lock:
+                if self._workers.get(cam_id) is worker:
+                    del self._workers[cam_id]
 
-    async def _stop_worker(self, worker: _Worker, timeout: float | None = None) -> None:
+    async def _stop_worker(self, worker: _Worker, timeout: float | None = None, *,
+                           confirm: bool = False) -> None:
         timeout = self.config.stop_timeout_seconds if timeout is None else timeout
         task = worker.task
         if task is not None and not task.done():
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
             await asyncio.wait({task}, timeout=timeout)
             if not task.done():
                 logger.warning("ingest: cam %s did not stop in %.1fs, killing", worker.target.cam_id, timeout)
@@ -147,6 +157,15 @@ class IngestSupervisor:
                 await asyncio.wait({task}, timeout=1.0)
         else:
             self._force_kill(worker)
+        if confirm:
+            proc = worker.stopping_proc
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+            if (task is not None and not task.done()) or (proc is not None and proc.returncode is None):
+                raise RuntimeError(f"Ingest camera {worker.target.cam_id} has not stopped")
         cam_hub = self.hub.peek(worker.target.cam_id)
         if cam_hub is not None:
             cam_hub.reset_stream("stopped")

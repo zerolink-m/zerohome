@@ -8,7 +8,7 @@ from app.schemas.base import StrictModel
 
 
 class InvitationCreate(StrictModel):
-    device_type: Literal["cams", "switches"]
+    device_type: Literal["cams", "switches", "connections"]
     device_id: int
     email: EmailStr = Field(max_length=255)
 
@@ -20,7 +20,7 @@ class InvitationCreate(StrictModel):
 
 class InvitationOut(StrictModel):
     id: int
-    device_type: Literal["cams", "switches"]
+    device_type: Literal["cams", "switches", "connections"]
     device_id: int
     email: str
     invited_by: int
@@ -31,7 +31,7 @@ class InvitationOut(StrictModel):
 
 class InvitationMineOut(StrictModel):
     id: int
-    device_type: Literal["cams", "switches"]
+    device_type: Literal["cams", "switches", "connections"]
     device_id: int
     device_name: str
     invited_by: int

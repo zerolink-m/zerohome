@@ -299,7 +299,7 @@ def register_contracts():
           operation_errors={"create": (codes.INVITATION_INVALID, codes.INVITATION_ALREADY_EXISTS,
                                        codes.INVITATION_OWNER_FORBIDDEN)},
           optional_delete_body=True,
-          note="Создать приглашение может владелец устройства или admin; принять его может адресат или admin.",
+          note="Владелец устройства или соединения и admin могут создать приглашение. Адресат или admin могут принять его. Приглашение на соединение даёт просмотр его устройств.",
           names={"list":"list_invitations", "create_bulk":"create_invitations_bulk", "get_bulk":"get_invitations_bulk", "delete_bulk":"delete_invitations_bulk"})
     _crud(shares, "share", "share", "shares", SharingOut, SharingCreate, create_response=SharingCreateOut,
           errors=(codes.OBJECT_NOT_FOUND, codes.FORBIDDEN_RESOURCE, codes.SHARE_INVALID, codes.RECORDING_NOT_CONFIGURED),
@@ -307,7 +307,9 @@ def register_contracts():
           note="Токен ссылки выдаётся только при создании; последующее чтение его не возвращает. Храните токен как секрет.",
           names={"list":"list_shares", "create_bulk":"create_shares_bulk", "get_bulk":"get_shares_bulk", "delete_bulk":"delete_shares_bulk"})
     _action(invitations.accept_invitation, "Принять приглашение", response=InvitationOut, result_key="invitation", code=codes.EDITED,
-            alternatives=((codes.NOT_CHANGED, "Приглашение уже принято."),), errors=(codes.OBJECT_NOT_FOUND, codes.FORBIDDEN_RESOURCE))
+            alternatives=((codes.NOT_CHANGED, "Приглашение уже принято."),),
+            errors=(codes.OBJECT_NOT_FOUND, codes.FORBIDDEN_RESOURCE, codes.INVITATION_ALREADY_EXISTS,
+                    codes.INVITATION_OWNER_FORBIDDEN))
     _action(invitations.decline_invitation, "Отклонить и удалить приглашение", response=DeletedId, result_key="invitation", code=codes.DELETED,
             errors=(codes.OBJECT_NOT_FOUND, codes.FORBIDDEN_RESOURCE))
 

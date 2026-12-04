@@ -121,9 +121,11 @@ async def _after_patch(cam: Cam, control_touched: bool, source_changed: bool, fi
     await motion_lifecycle.on_cam_saved(cam, fields)
 
 
-async def _visible_by_ids(ids: list[int], payload: TokenPayload, db: AsyncSession) -> dict[int, Cam]:
+async def _visible_by_ids(
+    ids: list[int], payload: TokenPayload, db: AsyncSession, *, allow_connection: bool = False,
+) -> dict[int, Cam]:
     stmt = select(Cam).where(Cam.id.in_(ids))
-    condition = _visibility_where(payload)
+    condition = _visibility_where(payload, allow_connection=allow_connection)
     if condition is not None:
         stmt = stmt.where(condition)
     return {c.id: c for c in (await db.execute(stmt)).scalars().all()}
@@ -149,7 +151,7 @@ async def list_cams(
     db: AsyncSession = Depends(get_db),
 ):
     stmt = select(Cam)
-    condition = _visibility_where(payload)
+    condition = _visibility_where(payload, allow_connection=True)
     if condition is not None:
         stmt = stmt.where(condition)
     if not q.sort_by:
@@ -189,7 +191,7 @@ async def get_cams_bulk(
     db: AsyncSession = Depends(get_db),
 ):
     id_list = parse_ids(ids, BULK_MAX)
-    found = await _visible_by_ids(id_list, payload, db)
+    found = await _visible_by_ids(id_list, payload, db, allow_connection=True)
     if any(i not in found for i in id_list):
         # missing and invisible ids are indistinguishable: atomic 082, nothing revealed
         raise AppError(OBJECT_NOT_FOUND, "Camera not found")
@@ -291,7 +293,7 @@ async def delete_cams_bulk(
 
 @router.get("/{id}", dependencies=[_READ])
 async def get_cam(id: int, payload: TokenPayload = Depends(require_access), db: AsyncSession = Depends(get_db)):
-    cam = await _get_visible_cam(id, payload, db)
+    cam = await _get_visible_cam(id, payload, db, allow_connection=True)
     return single("cam", _serialize(cam, payload))
 
 

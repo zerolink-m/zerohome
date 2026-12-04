@@ -94,6 +94,7 @@ class MotionDetectionSession:
         self.ffmpeg_process: Optional[asyncio.subprocess.Process] = None  # current frame source
         self.source: str | None = None  # "hub" | "rtsp" while running
         self._owned: set[consumer.OwnedProcess] = set()
+        self._stopping_processes: set[asyncio.subprocess.Process] = set()
 
     async def start(self):
         """Start motion detection."""
@@ -108,12 +109,15 @@ class MotionDetectionSession:
         logger.debug(f"[Cam {self.cam.id}] Tracker settings: max_age=2.0s, iou_threshold=0.3")
         logger.debug(f"[Cam {self.cam.id}] Monitoring for {len(self.user_settings)} user(s)")
 
-    async def stop(self):
+    async def stop(self, *, confirm: bool = False):
         """Stop motion detection."""
         self.is_running = False
+        if confirm:
+            self._stopping_processes.update(owned.process for owned in self._owned)
 
         if self.task:
-            self.task.cancel()
+            if not self.task.cancelling():
+                self.task.cancel()
             try:
                 await self.task
             except asyncio.CancelledError:
@@ -128,6 +132,14 @@ class MotionDetectionSession:
             except Exception as exc:
                 logger.warning(f"Error stopping ffmpeg: {exc}")
         self._owned.clear()
+
+        if confirm:
+            self._stopping_processes = {proc for proc in self._stopping_processes if proc.returncode is None}
+            for proc in self._stopping_processes:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+            if self._stopping_processes:
+                raise RuntimeError(f"Motion camera {self.cam.id} has not stopped")
 
         logger.info(f"Stopped motion detection for cam {self.cam.id}")
 

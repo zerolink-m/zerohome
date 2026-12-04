@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Run as the dedicated Docker operator/root. Requires Bash, flock, gzip, Python 3.
 # ZEROHOME_EXTERNAL_DB=1 uses the external database layout: no db container and no
-# automatic backup (the operator backs up that database). Migration still runs
-# under the MySQL lock when this node is the migration node.
-# ZEROHOME_MIGRATE=0 updates only this node's app container and waits for the
-# lock. Unset (or 1) keeps the single-node behavior: backup when the database
-# is the Compose db service, then migrate, then restart.
+# automatic backup (the operator backs up that database).
+# The shared database selects cluster mode. In that mode, every updater can
+# apply migrations under the MySQL lock unless ZEROHOME_CLUSTER_MIGRATE=0.
+# ZEROHOME_MIGRATE controls migrations on standalone installations.
 set -Eeuo pipefail
 umask 077
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,13 +40,6 @@ if [[ -n "${ZEROHOME_COMPOSE_OVERRIDE:-}" || -f "$override" ]]; then
     compose+=(-f "$override")
 fi
 
-# Unset means "this node migrates", including a first install and the existing
-# built-in updater. Additional nodes must set ZEROHOME_MIGRATE=0 explicitly.
-migrate_role=1
-case "${ZEROHOME_MIGRATE:-}" in
-    0|false|FALSE|no|NO) migrate_role=0 ;;
-esac
-
 # Never source the config as shell code or print its secrets.
 compose_config="$("${compose[@]}" config --format json)"
 image="$(python3 -c '
@@ -80,26 +72,95 @@ if [[ "$external" == 0 ]]; then
     "${compose[@]}" up -d --no-deps --no-recreate --pull never --wait --wait-timeout 360 db
 fi
 
-if [[ "$migrate_role" == 0 ]]; then
-    # Wait before stopping the app. GET_LOCK blocks while the migration node
-    # holds zerohome_migrate, then this process releases it without alembic.
-    # If this runs before the migration node takes the lock, the wait returns
-    # immediately: start that node first.
-    printf '%s\n' 'Not the migration node (ZEROHOME_MIGRATE=0): waiting until the migration lock is free, then updating only this app container.'
-    "${compose[@]}" run --rm --no-deps -e ZEROHOME_MIGRATE_WAIT=1 migrate
-    "${compose[@]}" run --rm -T --no-deps --pull never app alembic current --check-heads
-    "${compose[@]}" stop -t 60 app
-    "${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 180 app
+migration() {
+    # Use this updater's helper with the pinned image's migration graph and
+    # database credentials. This also checks an older pinned image safely.
+    local -a runner=("${compose[@]}" run --rm -T -i --no-deps --pull never \
+        -e MIGRATE_LOCK_TIMEOUT_SECONDS \
+        -e "ZEROHOME_MIGRATE=${ZEROHOME_MIGRATE:-1}" \
+        -e "ZEROHOME_CLUSTER_MIGRATE=${ZEROHOME_CLUSTER_MIGRATE:-1}" migrate python)
+    if [[ "${1:-}" == --hold-for-app-start ]]; then
+        # Leave stdin open for the host's startup acknowledgement.
+        "${runner[@]}" -c "$(< "$ROOT/deploy/migrate_locked.py")" "$@"
+    else
+        "${runner[@]}" - "$@" < "$ROOT/deploy/migrate_locked.py"
+    fi
+}
+
+app_up() {
+    "${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 180 app || return
+}
+
+deployment_healthy() {
     printf 'Deployment healthy: %s\n' "$ZEROHOME_IMAGE"
+}
+
+deployment_failed() {
+    printf '%s\n' 'Deployment failed. App may be stopped; inspect logs and schema before manual recovery. No automatic schema rollback.' >&2
+}
+
+cluster_app_update() {
+    local version="$1" pid ready read_fd write_fd reply=cluster-start-failed
+    coproc UPDATE_LOCK { migration --hold-for-app-start --apply-update cluster --local-version "$version"; }
+    pid=$UPDATE_LOCK_PID
+    exec {read_fd}<&"${UPDATE_LOCK[0]}" {write_fd}>&"${UPDATE_LOCK[1]}"
+    if ! IFS= read -r ready <&"$read_fd" || [[ "$ready" != cluster-start-ready ]]; then
+        exec {read_fd}<&- {write_fd}>&-
+        wait "$pid" || return
+        printf '%s\n' 'Cluster update did not receive confirmation from the migration process.' >&2
+        return 1
+    fi
+    if "${compose[@]}" stop -t 60 app && app_up; then
+        reply=cluster-started
+    fi
+    printf '%s\n' "$reply" >&"$write_fd" || true
+    exec {read_fd}<&- {write_fd}>&-
+    wait "$pid" || return
+    [[ "$reply" == cluster-started ]]
+}
+
+plan="$(migration --update-plan)"
+case "$plan" in
+    cluster-current|cluster-migrate|standalone-current|standalone-migrate) ;;
+    *) printf 'Unexpected database update plan: %s\n' "$plan" >&2; exit 1 ;;
+esac
+was_running=false
+if [[ -n "$container" ]]; then
+    was_running="$(docker inspect --format '{{.State.Running}}' "$container")"
+fi
+
+if [[ "$plan" == cluster-* ]]; then
+    local_version=
+    if [[ "$plan" == cluster-migrate && "$was_running" == true ]]; then
+        local_version="$(docker exec "$container" python -c 'from app.version import APP_VERSION; print(APP_VERSION)')"
+        [[ -n "$local_version" ]] || { printf '%s\n' 'Could not determine the running app version.' >&2; exit 1; }
+    fi
+    if [[ "$plan" == cluster-migrate && "$external" == 0 ]]; then
+        # A built-in DB on a single cluster-enabled machine still gets a
+        # consistent logical backup. Keep the app online until preflight.
+        bash "$ROOT/deploy/backup.sh" "$BACKUPS" "${compose[@]}"
+    elif [[ "$plan" == cluster-migrate ]]; then
+        printf '%s\n' 'External database: refusing automatic backup. Back up the shared database before updating.'
+    fi
+    cluster_app_update "$local_version"
+    deployment_healthy
     exit 0
 fi
 
-was_running=false
-if [[ "$external" == 0 && -n "$container" ]]; then
-    was_running="$(docker inspect --format '{{.State.Running}}' "$container")"
-fi
+standalone_migrate="${ZEROHOME_MIGRATE:-1}"
+case "${standalone_migrate,,}" in
+    0|false|no)
+        migration --apply-update standalone
+        "${compose[@]}" stop -t 60 app
+        app_up
+        deployment_healthy
+        exit 0
+        ;;
+    ''|1|true|yes) ;;
+    *) printf '%s\n' 'ZEROHOME_MIGRATE must be 0 or 1.' >&2; exit 1 ;;
+esac
 "${compose[@]}" stop -t 60 app
-trap 'printf "%s\n" "Deployment failed. App may be stopped; inspect logs and schema before manual recovery. No automatic schema rollback." >&2' ERR
+trap deployment_failed ERR
 if [[ "$external" == 1 ]]; then
     printf '%s\n' 'External database: refusing automatic backup. This script will not run mysqldump and will not start a database container. Back up the external database yourself; schema migration still runs under the MySQL lock.'
 else
@@ -110,6 +171,19 @@ else
         exit 1
     fi
 fi
-"${compose[@]}" run --rm --no-deps migrate
-"${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 180 app
-printf 'Deployment healthy: %s\n' "$ZEROHOME_IMAGE"
+if migration --apply-update standalone; then
+    :
+else
+    status=$?
+    # Exit 3 from the helper means the mode changed before any schema change.
+    if [[ "$status" == 3 ]]; then
+        if [[ "$was_running" == true ]]; then
+            docker start "$container"
+        fi
+    else
+        deployment_failed
+    fi
+    exit "$status"
+fi
+app_up
+deployment_healthy

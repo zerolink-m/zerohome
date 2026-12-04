@@ -13,10 +13,14 @@ The database host, port, user, password and name come from app settings, the
 same fields settings.database_url is built from. The script does not read or
 parse a URL out of the environment.
 """
+import argparse
 import asyncio
+import json
 import os
+import select
 import sys
 import threading
+import time
 from pathlib import Path
 
 LOCK_NAME = "zerohome_migrate"
@@ -27,7 +31,10 @@ RELEASE_LOCK_SQL = "SELECT RELEASE_LOCK(%s)"
 # close aborts alembic without waiting out this whole interval.
 HEARTBEAT_INTERVAL_SECONDS = 15
 LOCK_WATCH_INTERVAL_SECONDS = 0.2
+APP_START_TIMEOUT_SECONDS = 300
+MODE_CHANGED_EXIT_STATUS = 3
 _TRUE = {"1", "true", "TRUE", "yes", "YES"}
+_FALSE = {"0", "false", "no"}
 
 
 class LockLost(BaseException):
@@ -158,7 +165,7 @@ def _run_upgrade_while_locked(connection, upgrade, name):
             _raise_in_thread(worker, LockLost)
         # Do not release the lock while alembic is still running.
         worker.join()
-    if aborted or isinstance(outcome.get("exc"), LockLost):
+    if aborted or lost.is_set() or isinstance(outcome.get("exc"), LockLost):
         extra = outcome.get("exc")
         if extra is not None and not isinstance(extra, LockLost):
             print(
@@ -224,6 +231,127 @@ def run_alembic_upgrade():
     from alembic.config import Config
 
     command.upgrade(Config(str(root / "alembic.ini")), "head")
+
+
+def _migration_enabled(name):
+    raw = os.getenv(name, "").strip().lower()
+    if not raw or raw in {"1", "true", "yes"}:
+        return True
+    if raw in _FALSE:
+        return False
+    raise SystemExit(f"{name} must be 0 or 1, got {raw!r}.")
+
+
+def _schema_tables(connection):
+    return {row[0] for row in connection.query_all(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_schema = DATABASE() AND table_name IN "
+        "('alembic_version', 'global_settings', 'global_config', 'nodes')"
+    )}
+
+
+def _shared_cluster_settings(connection, tables):
+    # Older databases and a fresh install may not have runtime settings yet.
+    table = next((name for name in ("global_settings", "global_config") if name in tables), None)
+    if table is None:
+        return False, 10
+    settings = {key: json.loads(value) for key, value in connection.query_all(
+        f"SELECT `key`, CAST(value AS CHAR) FROM {table} "
+        "WHERE `key` IN ('CLUSTER_ENABLED', 'NODE_HEARTBEAT_INTERVAL_SECONDS')"
+    )}
+    cluster = settings.get("CLUSTER_ENABLED", False)
+    interval = settings.get("NODE_HEARTBEAT_INTERVAL_SECONDS", 10)
+    if type(cluster) is not bool or type(interval) is not int or interval < 1:
+        raise SystemExit("Invalid shared cluster settings. Correct them before updating.")
+    if cluster and "nodes" not in tables:
+        raise SystemExit("Cluster mode is enabled, but the nodes table is missing.")
+    return cluster, interval
+
+
+def _current_revisions(connection, tables):
+    if "alembic_version" not in tables:
+        return ()
+    return tuple(sorted(row[0] for row in connection.query_all("SELECT version_num FROM alembic_version")))
+
+
+def _upgrade_needed(current):
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from alembic.script.revision import RevisionError
+    from alembic.util import CommandError
+
+    scripts = ScriptDirectory.from_config(Config(str(app_root() / "alembic.ini")))
+    heads = scripts.get_heads()
+    if len(heads) != 1:
+        raise SystemExit(f"The target image must have one Alembic head, found {heads!r}.")
+    target = heads[0]
+    if current == (target,):
+        return None
+    try:
+        # Inspect the revision graph without invoking any DDL. This also rejects
+        # unknown revisions from a newer image and incompatible branches.
+        if any(scripts.get_revision(revision).revision != revision for revision in current):
+            raise CommandError("the database revision is not a full revision ID")
+        list(scripts.iterate_revisions(target, current or "base"))
+    except (CommandError, RevisionError) as exc:
+        raise SystemExit(f"Cannot upgrade schema {current or 'base'} to {target}: {exc}") from exc
+    return target
+
+
+def _verify_online_versions(connection, interval, local_version):
+    online = connection.query_all(
+        "SELECT node_id, version FROM nodes "
+        "WHERE heartbeat_at >= UNIX_TIMESTAMP() - %s ORDER BY node_id",
+        (2 * interval,),
+    )
+    expected = local_version or (online[0][1] if online else "")
+    if online and (not expected or any(version != expected for _, version in online)):
+        details = ", ".join(f"{node_id!r}={version!r}" for node_id, version in online)
+        local = f" Local app version: {local_version!r}." if local_version else ""
+        raise SystemExit(f"Cluster migration deferred: online node versions differ.{local} Online nodes: {details}.")
+
+
+def update_schema(connection, *, expected_mode=None, local_version=""):
+    """Classify or upgrade the database under the same advisory lock."""
+    tables = _schema_tables(connection)
+    cluster, interval = _shared_cluster_settings(connection, tables)
+    mode = "cluster" if cluster else "standalone"
+    if expected_mode is not None and mode != expected_mode:
+        print(f"Database mode changed to {mode} during the update. Retry the deployment.", file=sys.stderr)
+        raise SystemExit(MODE_CHANGED_EXIT_STATUS)
+    current = _current_revisions(connection, tables)
+    target = _upgrade_needed(current)
+    if expected_mode is None:
+        print(f"{mode}-{'migrate' if target else 'current'}")
+        return
+    if target is None:
+        print(f"Database already at Alembic head {current[0]}.", file=sys.stderr)
+        return
+    switch = "ZEROHOME_CLUSTER_MIGRATE" if cluster else "ZEROHOME_MIGRATE"
+    if not _migration_enabled(switch):
+        raise SystemExit(f"Schema {current or 'base'} needs {target}, but {switch}=0.")
+    if cluster:
+        _verify_online_versions(connection, interval, local_version)
+    print(f"Upgrading schema {current or 'base'} to {target} under MySQL lock.", file=sys.stderr)
+    run_alembic_upgrade()
+    if _current_revisions(connection, _schema_tables(connection)) != (target,):
+        raise SystemExit(f"Schema did not reach target revision {target}.")
+
+
+def wait_for_app_start(connection):
+    """Keep the rollout lock until Compose confirms the local replacement."""
+    if connection.lock_lost.is_set():
+        raise LockLost()
+    print("cluster-start-ready", flush=True)
+    deadline = time.monotonic() + APP_START_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        if connection.lock_lost.is_set():
+            raise LockLost()
+        if select.select([sys.stdin], [], [], LOCK_WATCH_INTERVAL_SECONDS)[0]:
+            if sys.stdin.readline().strip() == "cluster-started":
+                return
+            break
+    raise SystemExit("Local app did not confirm startup while holding the migration lock.")
 
 
 class MysqlLockConnection:
@@ -346,10 +474,15 @@ class MysqlLockConnection:
     def execute(self, sql, params=()):
         return self._submit(self._query(sql, params))
 
-    async def _query(self, sql, params):
+    def query_all(self, sql, params=()):
+        return self._submit(self._query(sql, params, all_rows=True))
+
+    async def _query(self, sql, params, *, all_rows=False):
         async with self._gate:
             async with self._conn.cursor() as cursor:
                 await cursor.execute(sql, params)
+                if all_rows:
+                    return await cursor.fetchall()
                 return await cursor.fetchone()
 
     def close(self):
@@ -402,15 +535,27 @@ def wait_only(argv):
 
 
 def main(argv=None):
-    args = list(sys.argv[1:] if argv is None else argv)
-    unknown = [arg for arg in args if arg != "--wait"]
-    if unknown:
-        print("usage: migrate_locked.py [--wait]", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(description=__doc__)
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--wait", action="store_true")
+    operation.add_argument("--update-plan", action="store_true")
+    operation.add_argument("--apply-update", choices=("cluster", "standalone"))
+    parser.add_argument("--local-version", default="")
+    parser.add_argument("--hold-for-app-start", action="store_true")
+    args = parser.parse_args(argv)
+    if args.hold_for_app_start and args.apply_update != "cluster":
+        parser.error("--hold-for-app-start requires --apply-update cluster")
     timeout = lock_timeout_seconds()
     connection = open_lock_connection()
     try:
-        if wait_only(args):
+        if args.update_plan or args.apply_update:
+            def update():
+                update_schema(connection, expected_mode=args.apply_update, local_version=args.local_version)
+                if args.hold_for_app_start:
+                    wait_for_app_start(connection)
+
+            return migrate_under_lock(connection, update, timeout)
+        if wait_only(["--wait"] if args.wait else []):
             print(
                 "Waiting for the migration lock. This node will not change the schema.",
                 file=sys.stderr,

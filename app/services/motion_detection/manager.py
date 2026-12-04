@@ -92,13 +92,16 @@ async def start_motion_detection(cam_id: int) -> bool:
             return False
 
 
-async def stop_motion_detection(cam_id: int) -> bool:
+async def stop_motion_detection(cam_id: int, *, confirm: bool = False) -> bool:
     """Stop motion detection for a camera."""
     async with _lock(cam_id):
         session = _active_sessions.get(cam_id)
         if session is None:
             return False
-        await session.stop()
+        if confirm:
+            await session.stop(confirm=True)
+        else:
+            await session.stop()
         _active_sessions.pop(cam_id, None)
         return True
 

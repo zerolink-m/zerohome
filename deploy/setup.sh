@@ -19,7 +19,7 @@ Usage: sudo bash deploy/setup.sh [--mode builtin|external|follower] [--install-d
 Installs ZeroHome on a fresh Debian/Ubuntu amd64 host. It does not migrate an
 existing installation, remove packages, or delete Docker volumes/data.
 Defaults: --install-dir /opt/zerohome --config-dir /etc/zerohome.
-Use follower to join an initialized external database without migrations or admin bootstrap.
+Use follower to join an initialized external database using its cluster migration policy and existing administrator.
 EOF
 }
 
@@ -210,6 +210,10 @@ if [[ "$ENABLE_TIMER" == 1 ]]; then
     # Exclusive shell redirections keep a file that appears after preflight
     # from being truncated or replaced.
     set -o noclobber
+    cluster_migrate=1
+    if [[ "${ZEROHOME_CLUSTER_MIGRATE:-1}" == 0 ]]; then
+        cluster_migrate=0
+    fi
     cat > "$SERVICE" <<EOF
 [Unit]
 Description=Backup, migrate and update ZeroHome stable image
@@ -221,6 +225,7 @@ Wants=network-online.target
 Type=oneshot
 WorkingDirectory=$INSTALL_DIR
 Environment=ZEROHOME_DEPLOY_CONFIG=$CONFIG_DIR/deployment.conf
+Environment=ZEROHOME_CLUSTER_MIGRATE=$cluster_migrate
 ExecStart=$INSTALL_DIR/deploy/update.sh
 TimeoutStartSec=30min
 UMask=0077

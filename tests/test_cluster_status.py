@@ -5,6 +5,7 @@ import pytest
 
 from app.core.config import settings
 from app.models.node import Assignment, Node
+from app.models.runtime_config import NodeCapability
 from app.services.cluster import runner as runner_mod
 from app.services.cluster import status as status_mod
 from app.services.cluster.runner import ClusterFunction
@@ -100,3 +101,17 @@ async def test_selection_failure_is_skipped(client, mk_user, monkeypatch):
     monkeypatch.setattr(status, "default_functions", lambda: [bad])
     r = await client.get("/v1/cluster", headers=bearer(await tok(mk_user, "a@x.io", "admin")))
     assert r.json()["code"] == "000" and r.json()["data"]["cluster"]["unassigned"] == []
+
+
+async def test_unassigned_when_all_eligible_nodes_are_at_capacity(sessionmaker_, monkeypatch):
+    now = int(time.time())
+    await seed(sessionmaker_, now)
+    monkeypatch.setattr(settings, "CLUSTER_ENABLED", True)
+    monkeypatch.setattr(status_mod, "get_node_id", lambda: "a")
+    async with sessionmaker_() as db:
+        db.add(NodeCapability(node_id="a", capability="ingest", capacity=1))
+        await db.commit()
+        cluster = await status_mod.collect(db, settings, [fn("ingest", {1: "payload", 2: "payload"})], now=now)
+    assert cluster["unassigned"] == [
+        {"function": "ingest", "resource_id": 2, "reason": "capacity_exhausted"},
+    ]

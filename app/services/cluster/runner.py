@@ -6,7 +6,8 @@ Two background loops:
     for each function renew held leases, release what is no longer wanted, and acquire
     free ones. Local work runs only while we hold the lease.
 
-Per-camera functions ('ingest', 'motion'): one lease per camera, acquired up to a fair share.
+Per-camera functions ('ingest', 'motion'): one lease per camera. Peers claim free
+work and reserve handoffs in the database to reach a fair share.
 Global functions ('healthcheck', 'switch_sync', 'connection_sync', 'tuya_events'): one lease
 with resource_id 0; whoever takes it first runs the module's loop (start() every cycle is
 idempotent), a node without the capability never takes it. No fair share for them.
@@ -19,10 +20,6 @@ work stops without waiting for another node to take the row. The clock starts at
 last successful renew (not at the start of the attempt) and is checked even while a
 DB call is still in flight, so a slow query cannot eat the margin or hide a missed renew.
 
-Fair share: ceil(wanted cameras / live nodes with the capability). Cameras that stay without
-an owner for a full renew interval may be taken beyond the share, so none stays unserved.
-There is no rebalancing of cameras that are already owned.
-
 Media (CLUSTER_ENABLED only): this process also listens for fMP4 from other nodes
 and, for a camera it does not own, pulls that fMP4 into the local hub while
 somebody here is watching. CLUSTER_ENABLED=false starts neither side.
@@ -33,17 +30,16 @@ import asyncio
 import contextlib
 import hashlib
 import logging
-import math
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable
 
 from sqlalchemy import select
 
 from app.core.config import settings as app_settings
 from app.db import session as db_session
-from app.services.cluster import leases
+from app.services.cluster import leases, rebalance
 from app.services.cluster.identity import get_node_id, local_capabilities
 from app.version import APP_VERSION
 
@@ -52,6 +48,7 @@ logger = logging.getLogger(__name__)
 GLOBAL_RESOURCE_ID = 0
 GLOBAL_FUNCTIONS = ("healthcheck", "switch_sync", "connection_sync", "tuya_events")
 FUNCTIONS = ("ingest", "motion") + GLOBAL_FUNCTIONS
+_STOP_CONFIRM_POLL_SECONDS = 1.0
 
 
 @dataclass
@@ -65,6 +62,7 @@ class ClusterFunction:
     # payload -> comparable; when it changes for a held camera, local work is restarted.
     fingerprint: Callable[[Any], Any] | None = None
     active: Callable[[int], bool] | None = None
+    confirm_stop: Callable[[int], Awaitable[None]] | None = None
 
 
 @dataclass
@@ -74,6 +72,10 @@ class _Held:
     task: asyncio.Task | None = None
     running: bool = False
     fp: Any = None
+    draining: bool = False
+    stopping: bool = False
+    stop_task: asyncio.Task | None = None
+    preparing_ingest: bool = False
 
 
 def cam_fingerprint(cam: Any) -> str:
@@ -112,6 +114,11 @@ def default_functions() -> list[ClusterFunction]:
         if supervisor is not None:
             await supervisor.stop(cam_id)
 
+    async def confirm_ingest_stop(cam_id: int) -> None:
+        supervisor = ingest_lifecycle.peek_supervisor()
+        if supervisor is not None:
+            await supervisor.stop(cam_id, confirm=True)
+
     async def motion_select() -> dict[int, Any]:
         """cam_id -> fingerprint of the camera (a running session keeps its own copy of the
         camera row, so a changed camera needs a restart by the owner)."""
@@ -125,11 +132,15 @@ def default_functions() -> list[ClusterFunction]:
     async def motion_start(cam_id: int, _payload: Any) -> bool:
         return await motion_detection.start_motion_detection(cam_id)
 
+    async def confirm_motion_stop(cam_id: int) -> None:
+        await motion_detection.stop_motion_detection(cam_id, confirm=True)
+
     return [
         ClusterFunction("ingest", ingest_lifecycle.select_targets, ingest_start, ingest_stop,
-                        prepare=ingest_lifecycle.prepare),
+                        prepare=ingest_lifecycle.prepare, confirm_stop=confirm_ingest_stop),
         ClusterFunction("motion", motion_select, motion_start, motion_detection.stop_motion_detection,
-                        fingerprint=lambda payload: payload, active=motion_detection.is_motion_detection_active),
+                        fingerprint=lambda payload: payload, active=motion_detection.is_motion_detection_active,
+                        confirm_stop=confirm_motion_stop),
         _global_function("healthcheck", healthcheck.start, healthcheck.stop),
         _global_function("switch_sync", switch_sync.start, switch_sync.stop),
         _global_function("connection_sync", connection_sync.start, connection_sync.stop),
@@ -150,7 +161,7 @@ class ClusterRunner:
         # One token per process. A second process with the same NODE_ID has another.
         self.holder = holder or secrets.token_hex(16)
         self._held: dict[tuple[str, int], _Held] = {}
-        self._orphan_since: dict[tuple[str, int], int] = {}
+        self._orphan_since: dict[str, dict[int, int]] = {}
         self._tasks: list[asyncio.Task] = []
         self._started = False
         self._wake = asyncio.Event()
@@ -262,9 +273,14 @@ class ClusterRunner:
             t.cancel()
         if tasks:
             await asyncio.wait(tasks, timeout=5.0)
+        unconfirmed: set[tuple[str, int]] = set()
         for f in self._funcs():
             for rid in sorted(self.held(f.name)):
                 h = self._held[(f.name, rid)]
+                if f.name in rebalance.CAMERA_FUNCTIONS:
+                    if not await self._confirmed_stop(f, rid, h):
+                        unconfirmed.add((f.name, rid))
+                    continue
                 self._cancel_start(h)
                 if h.task is not None:
                     await asyncio.wait({h.task}, timeout=2.0)
@@ -273,6 +289,8 @@ class ClusterRunner:
                 except Exception:
                     logger.exception("cluster: %s stop failed for cam %s", f.name, rid)
         for key, h in list(self._held.items()):
+            if key in unconfirmed:
+                continue
             try:
                 await self._db(lambda db, lease=h.lease: leases.release(db, lease))
             except Exception:
@@ -314,8 +332,30 @@ class ClusterRunner:
 
     # ----- local work -----
     def _cancel_start(self, h: _Held) -> None:
-        if h.task is not None and not h.task.done():
+        if h.task is not None and not h.task.done() and not h.task.cancelling():
             h.task.cancel()
+
+    async def _confirmed_stop(self, f: ClusterFunction, rid: int, h: _Held) -> bool:
+        self._cancel_start(h)
+        if h.task is not None:
+            _, pending = await asyncio.wait({h.task}, timeout=2.0)
+            if pending:
+                return False
+        if h.stop_task is None:
+            stop = f.confirm_stop or f.stop
+            h.stop_task = asyncio.create_task(stop(rid))
+        # A slow stop continues in the background without delaying renewals
+        # for unrelated cameras.
+        _, pending = await asyncio.wait({h.stop_task}, timeout=_STOP_CONFIRM_POLL_SECONDS)
+        if pending:
+            return False
+        task, h.stop_task = h.stop_task, None
+        try:
+            task.result()
+        except (Exception, asyncio.CancelledError):
+            logger.warning("cluster: %s cam %s stop was not confirmed", f.name, rid, exc_info=True)
+            return False
+        return True
 
     async def _drop(self, f: ClusterFunction, rid: int, *, release: bool) -> None:
         """Stop local work for the camera and forget the right (optionally release it).
@@ -325,23 +365,34 @@ class ClusterRunner:
         """
         key = (f.name, rid)
         h = self._held.get(key)
-        if h is None:
+        if h is None or h.stopping:
             return
-        self._cancel_start(h)
-        if h.task is not None:
-            await asyncio.wait({h.task}, timeout=2.0)
+        h.stopping = True
+        h.draining |= f.name in rebalance.CAMERA_FUNCTIONS
+        try:
+            await self._stop_and_release(f, rid, h, release)
+        finally:
+            h.stopping = False
+
+    async def _stop_and_release(self, f: ClusterFunction, rid: int, h: _Held, release: bool) -> None:
         had_viewers = False
         if self._media is not None and f.name == "ingest":
             try:
                 had_viewers = bool(self._media.has_local_viewers(rid))
             except Exception:
                 logger.exception("cluster: viewer check failed for cam %s", rid)
-        try:
-            await f.stop(rid)
-        except Exception:
-            logger.exception("cluster: %s stop failed for cam %s", f.name, rid)
-        finally:
-            self._held.pop(key, None)
+        if h.draining:
+            if not await self._confirmed_stop(f, rid, h):
+                return
+        else:
+            self._cancel_start(h)
+            if h.task is not None:
+                await asyncio.wait({h.task}, timeout=2.0)
+            try:
+                await f.stop(rid)
+            except Exception:
+                logger.exception("cluster: %s stop failed for cam %s", f.name, rid)
+        self._held.pop((f.name, rid), None)
         if had_viewers and self._media is not None and f.name == "ingest":
             try:
                 await self._media.on_lost(rid)
@@ -349,7 +400,9 @@ class ClusterRunner:
                 logger.exception("cluster: remote ingest start failed for cam %s", rid)
         if release:
             try:
-                await self._db(lambda db: leases.release(db, h.lease))
+                await self._db(lambda db: leases.release(
+                    db, h.lease, now=self._now() if h.draining else None,
+                ))
             except Exception:
                 logger.warning("cluster: release %s/%s failed (lease will expire)", f.name, rid)
 
@@ -378,18 +431,27 @@ class ClusterRunner:
                     held = self._held.get((f.name, rid))
                     if held is None:
                         continue
-                    if now - held.renewed_at >= limit:
+                    if now >= min(held.renewed_at + limit, held.lease.expires_at - self._renew_interval):
                         logger.error("cluster: %s cam %s not renewed for %ss, stopping local work",
                                      f.name, rid, now - held.renewed_at)
                         await self._drop(f, rid, release=False)
 
     def _schedule_start(self, f: ClusterFunction, rid: int, payload: Any) -> None:
-        h = self._held[(f.name, rid)]
+        key = (f.name, rid)
+        h = self._held[key]
         if h.task is not None and not h.task.done():
             return
 
         async def _go() -> None:
             try:
+                if h.preparing_ingest:
+                    try:
+                        await self._media.on_acquired(rid)
+                    except Exception:
+                        logger.exception("cluster: remote ingest stop failed for cam %s", rid)
+                    h.preparing_ingest = False
+                if self._held.get(key) is not h or h.draining or self._now() >= h.lease.expires_at:
+                    return
                 h.running = bool(await f.start(rid, payload))
             except asyncio.CancelledError:
                 raise
@@ -398,6 +460,12 @@ class ClusterRunner:
                 logger.exception("cluster: %s start failed for cam %s", f.name, rid)
 
         h.task = asyncio.create_task(_go(), name=f"cluster-{f.name}-{rid}")
+
+    async def _renew(self, db: Any, lease: leases.Lease, motion_active: bool | None) -> int | None:
+        now = self._now()
+        if await leases.renew(db, lease, self._ttl, now, motion_active=motion_active):
+            return now + self._ttl
+        return None
 
     async def drain(self) -> None:
         """Waits for in-flight start tasks (tests, shutdown)."""
@@ -418,20 +486,22 @@ class ClusterRunner:
                 await self._fence()
 
     async def _reconcile_function(self, f: ClusterFunction) -> None:
-        if not local_capabilities(self.settings).get(f.name):
+        enabled = local_capabilities(self.settings).get(f.name)
+        camera_function = f.name in rebalance.CAMERA_FUNCTIONS
+        if not enabled and not camera_function:
             for rid in sorted(self.held(f.name)):
                 await self._drop(f, rid, release=True)
             return
 
         try:
-            desired = await asyncio.wait_for(f.select(), timeout=max(1, self._renew_interval))
+            desired = await asyncio.wait_for(f.select(), timeout=max(1, self._renew_interval)) if enabled else {}
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.warning("cluster: %s camera selection failed", f.name, exc_info=True)
             desired = None  # keep what we have; only renew
 
-        if desired is not None:
+        if desired is not None and not camera_function:
             for rid in sorted(self.held(f.name) - set(desired)):
                 await self._drop(f, rid, release=True)  # deleted / disabled
 
@@ -441,8 +511,7 @@ class ClusterRunner:
             try:
                 # `now` is read inside the session, when the UPDATE actually runs.
                 active = f.active(rid) if f.active is not None else None
-                ok = await self._db(lambda db, lease=lease: leases.renew(
-                    db, lease, self._ttl, self._now(), motion_active=active))
+                expires_at = await self._db(lambda db: self._renew(db, lease, active))
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -452,28 +521,42 @@ class ClusterRunner:
             if current is None or current.lease is not lease:
                 # Fenced while the renew was in flight. A late success must not keep
                 # the row: local work is already stopped.
-                if ok:
+                if expires_at is not None:
                     try:
                         await self._db(lambda db, lease=lease: leases.release(db, lease))
                     except Exception:
                         logger.warning("cluster: release %s/%s after late renew failed", f.name, rid)
                 continue
-            if ok:
+            if expires_at is not None:
+                current.lease = replace(lease, expires_at=expires_at)
                 current.renewed_at = self._now()
+                # Keep the lease live while this process can renew but has not
+                # confirmed that its local worker stopped.
+                if current.draining or (desired is not None and rid not in desired):
+                    await self._drop(f, rid, release=True)
             else:
                 logger.warning("cluster: lost right %s/%s, stopping", f.name, rid)
                 await self._drop(f, rid, release=False)
 
-        if desired is not None:
+        if enabled and desired is not None:
             missing = [rid for rid in sorted(desired) if (f.name, rid) not in self._held]
-            if missing:
-                await self._acquire(f, desired, missing)
+            if camera_function:
+                await self._reconcile_camera_assignments(f, desired, missing)
+            else:
+                for rid in missing:
+                    lease = await self._db(lambda db: leases.try_acquire(
+                        db, f.name, rid, self.node_id, self._ttl, self._now(), self.holder,
+                    ))
+                    if lease is not None:
+                        self._on_acquired(f, lease)
 
         if desired is not None:
             for rid in sorted(self.held(f.name)):
                 if rid not in desired:
                     continue
                 h = self._held[(f.name, rid)]
+                if h.draining:
+                    continue
                 if f.fingerprint is not None:
                     fp = f.fingerprint(desired[rid])
                     if h.fp is not None and h.fp != fp:
@@ -482,72 +565,30 @@ class ClusterRunner:
                     h.fp = fp
                 self._schedule_start(f, rid, desired[rid])
 
-    async def _acquire(self, f: ClusterFunction, desired: dict[int, Any], missing: list[int]) -> None:
-        now = self._now()
+    async def _reconcile_camera_assignments(self, f: ClusterFunction, desired: dict[int, Any],
+                                            missing: list[int]) -> None:
+        unowned_since = self._orphan_since.setdefault(f.name, {})
+        for rid in unowned_since.keys() - desired.keys():
+            del unowned_since[rid]
+        changes = await self._db(lambda db: rebalance.reconcile(
+            db, f.name, self.node_id, self.holder, desired.keys(), missing, unowned_since,
+            self._now, self._ttl, self._renew_interval, int(self.settings.NODE_HEARTBEAT_INTERVAL_SECONDS),
+        ))
+        for lease in changes.acquired:
+            self._on_acquired(f, lease)
+        if changes.outgoing is not None:
+            held = self._held.get((f.name, changes.outgoing))
+            if held is not None and not held.draining:
+                await self._drop(f, changes.outgoing, release=True)
 
-        async def _load(db):
-            rows = {a.resource_id: a for a in await leases.list_assignments(db) if a.function == f.name}
-            try:
-                nodes = await leases.list_nodes(db, now, 2 * int(self.settings.NODE_HEARTBEAT_INTERVAL_SECONDS))
-            except Exception:
-                nodes = None
-            return rows, nodes
-
-        rows, nodes = await self._db(_load)
-        now = self._now()  # the load may have been slow; expiry is judged after it
-        if nodes is None or f.scope == "global":
-            share = len(desired)  # live nodes unknown / no fair share for global functions
-        else:
-            alive = {n.node_id for n in nodes if (n.capabilities or {}).get(f.name)} | {self.node_id}
-            share = math.ceil(len(desired) / len(alive))
-
-        mine: list[int] = []
-        orphans: list[int] = []
-        for rid in missing:
-            key = (f.name, rid)
-            row = rows.get(rid)
-            if row is not None and row.owner_node_id == self.node_id and row.expires_at > now:
-                # Our process's live row (holder matches, or an old row with no token).
-                # A different holder is another process with the same NODE_ID: not ours.
-                if row.holder not in (None, self.holder):
-                    self._orphan_since.pop(key, None)
-                else:
-                    mine.append(rid)
-                    self._orphan_since.pop(key, None)
-            elif row is None or row.owner_node_id is None or row.expires_at <= now:
-                orphans.append(rid)
-                self._orphan_since.setdefault(key, now)
-            else:
-                self._orphan_since.pop(key, None)  # live foreign owner
-        for key in [k for k in self._orphan_since if k[0] == f.name and k[1] not in desired]:
-            del self._orphan_since[key]
-
-        allowed = max(0, share - len(self.held(f.name)))
-        order = [(rid, True) for rid in mine] + [(rid, False) for rid in orphans]
-        for rid, is_mine in order:
-            key = (f.name, rid)
-            if not is_mine:
-                unowned_long = now - self._orphan_since.get(key, now) >= self._renew_interval
-                if allowed <= 0 and not unowned_long:
-                    continue
-            try:
-                lease = await self._db(lambda db, rid=rid: leases.try_acquire(
-                    db, f.name, rid, self.node_id, self._ttl, self._now(), self.holder))
-            except Exception:
-                logger.warning("cluster: acquire %s/%s failed", f.name, rid, exc_info=True)
-                continue
-            if lease is None:
-                continue
-            self._held[key] = _Held(lease=lease, renewed_at=self._now())
-            self._orphan_since.pop(key, None)
-            if not is_mine:
-                allowed -= 1
-            logger.info("cluster: acquired %s cam %s (generation %s)", f.name, rid, lease.generation)
-            if self._media is not None and f.name == "ingest":
-                try:
-                    await self._media.on_acquired(rid)
-                except Exception:
-                    logger.exception("cluster: remote ingest stop failed for cam %s", rid)
+    def _on_acquired(self, f: ClusterFunction, lease: leases.Lease) -> None:
+        rid = lease.resource_id
+        self._held[(f.name, rid)] = _Held(
+            lease=lease,
+            renewed_at=lease.expires_at - self._ttl,
+            preparing_ingest=self._media is not None and f.name == "ingest",
+        )
+        logger.info("cluster: acquired %s cam %s (generation %s)", f.name, rid, lease.generation)
 
 
 _runner: ClusterRunner | None = None
