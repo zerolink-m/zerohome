@@ -5,6 +5,7 @@ from app.models.invitation import Invitation
 from app.models.motion_event import MotionEvent
 from app.models.node import Assignment, Node
 from app.models.notification import NotificationJob
+from app.models.personalization import Favorite, UserTileLayout
 from app.models.push_settings import PushSettings
 from app.models.runtime_config import GlobalConfig, GlobalSetting, NodeCapability, NodeSetting, SystemSettings
 from app.models.session import Session
@@ -16,6 +17,8 @@ __all__ = [
     "Assignment",
     "Cam",
     "Connection",
+    "Favorite",
+    "UserTileLayout",
     "Invitation",
     "GlobalConfig",
     "GlobalSetting",

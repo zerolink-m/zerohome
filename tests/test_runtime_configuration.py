@@ -100,7 +100,7 @@ def test_every_secret_like_setting_is_redacted():
 
 
 @pytest.mark.asyncio
-async def test_system_settings_api_returns_stored_values_to_admin():
+async def test_global_settings_api_returns_stored_values_to_admin():
     from app.core.security import TokenPayload
     from app.routers.config import get_system_setting
 
@@ -120,8 +120,8 @@ async def test_system_settings_api_returns_stored_values_to_admin():
     for name, secret in values.items():
         response = await get_system_setting(name, admin, db)
         body = response.body.decode()
-        public = json.loads(body)["data"]["system_setting"]
-        assert public["value"] == secret
+        public = json.loads(body)["data"]["global_setting"]
+        assert public == {"key": name, "value": secret}
         assert response.headers["cache-control"] == "private, no-store"
 
 

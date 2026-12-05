@@ -232,11 +232,14 @@ async def test_state(client, users, _mock_ext):
     o, t, _ = users
     sid = await create(client, o)
     h = bearer(await tok(o))
-    r = await client.get(f"/v1/switches/{sid}/state", headers=h)
-    assert r.json()["code"] == "000" and r.json()["data"]["state"]["state"] == 0
+    r = await client.get(f"/v1/switches/{sid}", headers=h)
+    assert r.json()["code"] == "000" and r.json()["data"]["switch"]["state"] == 0
     r = await client.post(f"/v1/switches/{sid}/state", headers=h, json={"data": {"state": {"state": 1}}})
     assert r.json()["code"] == "000" and r.json()["data"]["state"]["state"] == 1
     assert _mock_ext == [(sid, 1)]
+    switch = (await client.get(f"/v1/switches/{sid}", headers=h)).json()["data"]["switch"]
+    assert switch["last_used"] >= switch["state_updated_at"]
+    assert switch["last_used_by"] == switch["owner"]
     r = await client.post(f"/v1/switches/{sid}/state", headers=h, json={"data": {"state": {"state": 5}}})
     assert r.json()["code"] == VALIDATION_ERROR
     r = await client.post(f"/v1/switches/{sid}/state", headers=bearer(await tok(t)), json={"data": {"state": {"state": 1}}})

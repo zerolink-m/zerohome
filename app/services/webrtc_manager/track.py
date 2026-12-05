@@ -86,6 +86,7 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
         self.relay = relay
         self.cam_id = cam_id if cam_id is not None else 0
         self.on_end = on_end
+        self.on_first_frame: Callable[[], None] | None = None
         self.want_audio = audio  # the session has an audio track: decode the hub's audio too
         self.source: str = "direct"
         self.end_reason: str | None = None
@@ -506,6 +507,12 @@ class RTSPVideoStreamTrack(VideoStreamTrack):
         )
         frame.pts = pts
         frame.time_base = VIDEO_TIME_BASE
+        if self.on_first_frame is not None:
+            callback, self.on_first_frame = self.on_first_frame, None
+            try:
+                callback()
+            except Exception:
+                logger.exception("webrtc: on_first_frame callback failed")
         return frame
 
     # ---------------------------------------------------------------- stop

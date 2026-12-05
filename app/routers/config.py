@@ -23,7 +23,8 @@ from app.models.node import Node
 from app.models.runtime_config import GlobalSetting, NodeCapability, NodeSetting, SystemSettings
 from app.schemas.config import (
     ConfigOut,
-    NodeConfigurationPatch,
+    NodeSettingsMap,
+    NodeCapabilitiesPatch,
     NodeConfigurationOut,
     ServerTimeOut,
     SettingOut,
@@ -174,7 +175,7 @@ async def get_supported_streams():
     return success({"streams": streams})
 
 
-@router.get("/system-settings", dependencies=[Depends(rate_limit("system_settings_read", capacity=60, per_minute=60))])
+@router.get("/global_settings", dependencies=[Depends(rate_limit("system_settings_read", capacity=60, per_minute=60))])
 async def list_system_settings(
     query: ListQuery = Depends(_setting_query),
     _: TokenPayload = Depends(require_access_admin),
@@ -183,7 +184,7 @@ async def list_system_settings(
     rows, total = await query.paginate(db, select(GlobalSetting))
     system = await db.get(SystemSettings, 1)
     return listing(
-        "system_settings",
+        "global_settings",
         [_system_setting(row) for row in rows],
         query=query,
         total=total,
@@ -192,7 +193,7 @@ async def list_system_settings(
     )
 
 
-@router.get("/system-settings/{key}", dependencies=[Depends(rate_limit("system_settings_read", capacity=60, per_minute=60))])
+@router.get("/global_settings/{key}", dependencies=[Depends(rate_limit("system_settings_read", capacity=60, per_minute=60))])
 async def get_system_setting(
     key: str,
     _: TokenPayload = Depends(require_access_admin),
@@ -205,17 +206,17 @@ async def get_system_setting(
         raise AppError(codes.OBJECT_NOT_FOUND, "Setting not found")
     system = await db.get(SystemSettings, 1)
     return single(
-        "system_setting",
+        "global_setting",
         _system_setting(row),
         metadata={"revision": system.revision if system else 0},
         headers={"Cache-Control": "private, no-store"},
     )
 
 
-@router.patch("/system-settings/{key}", dependencies=[Depends(rate_limit("system_settings_write", capacity=30, per_minute=30))])
+@router.patch("/global_settings/{key}", dependencies=[Depends(rate_limit("system_settings_write", capacity=30, per_minute=30))])
 async def update_system_setting(
     key: str,
-    body: SingleBody[SettingPatch] = Depends(single_body("setting", SettingPatch)),
+    body: SingleBody[SettingPatch] = Depends(single_body("global_setting", SettingPatch)),
     _: TokenPayload = Depends(require_access_admin),
     db: AsyncSession = Depends(get_db),
 ):
@@ -248,7 +249,7 @@ async def update_system_setting(
     revision = _bump_revision(system)
     await db.commit()
     return edited(
-        "system_setting",
+        "global_setting",
         _system_setting(row),
         metadata={"revision": revision, "restart_required": True},
         headers={"Cache-Control": "private, no-store"},
@@ -278,20 +279,56 @@ async def get_node(
     return single("node", await _node_payload(node, db))
 
 
-@router.patch("/nodes/{node_id}", dependencies=[Depends(rate_limit("nodes_write", capacity=30, per_minute=30))])
-async def update_node(
+_NODE_READ = Depends(rate_limit("nodes_read", capacity=60, per_minute=60))
+_NODE_WRITE = Depends(rate_limit("nodes_write", capacity=30, per_minute=30))
+
+
+@router.get("/nodes/{node_id}/node_settings", dependencies=[_NODE_READ])
+async def get_node_settings(node_id: str, _: TokenPayload = Depends(require_access_admin), db: AsyncSession = Depends(get_db)):
+    return await _read_node_map(node_id, "node_settings", "settings", db)
+
+
+@router.get("/nodes/{node_id}/node_capabilities", dependencies=[_NODE_READ])
+async def get_node_capabilities(node_id: str, _: TokenPayload = Depends(require_access_admin), db: AsyncSession = Depends(get_db)):
+    return await _read_node_map(node_id, "node_capabilities", "capabilities", db)
+
+
+async def _read_node_map(node_id: str, key: str, field: str, db: AsyncSession):
+    node = await db.get(Node, node_id)
+    if node is None:
+        raise AppError(codes.OBJECT_NOT_FOUND, "Node not found")
+    system = await db.get(SystemSettings, 1)
+    return single(key, (await _node_payload(node, db))[field],
+                  metadata={"revision": system.revision if system else 0},
+                  headers={"Cache-Control": "private, no-store"})
+
+
+@router.patch("/nodes/{node_id}/node_settings", dependencies=[_NODE_WRITE])
+async def update_node_settings(
     node_id: str,
-    body: SingleBody[NodeConfigurationPatch] = Depends(single_body("node", NodeConfigurationPatch)),
-    _: TokenPayload = Depends(require_access_admin),
-    db: AsyncSession = Depends(get_db),
+    body: SingleBody[NodeSettingsMap] = Depends(single_body("node_settings", NodeSettingsMap)),
+    _: TokenPayload = Depends(require_access_admin), db: AsyncSession = Depends(get_db),
 ):
+    return await _update_node(node_id, db, "node_settings", settings_patch=body.obj.root)
+
+
+@router.patch("/nodes/{node_id}/node_capabilities", dependencies=[_NODE_WRITE])
+async def update_node_capabilities(
+    node_id: str,
+    body: SingleBody[NodeCapabilitiesPatch] = Depends(single_body("node_capabilities", NodeCapabilitiesPatch)),
+    _: TokenPayload = Depends(require_access_admin), db: AsyncSession = Depends(get_db),
+):
+    return await _update_node(node_id, db, "node_capabilities", capabilities_patch=body.obj.root)
+
+
+async def _update_node(node_id, db, resource, *, settings_patch=None, capabilities_patch=None):
     system = await lock_system_settings(db)
     node = await db.get(Node, node_id, with_for_update=True)
     if node is None:
         raise AppError(codes.OBJECT_NOT_FOUND, "Node not found")
 
-    setting_values = body.obj.settings
-    capability_values = body.obj.capabilities
+    setting_values = settings_patch or {}
+    capability_values = capabilities_patch or {}
     unknown = sorted(set(setting_values) - node_fields())
     if unknown:
         raise AppError(codes.UNKNOWN_FIELD, "Unknown or non-node setting", fields={
@@ -340,10 +377,11 @@ async def update_node(
             row.capacity = capacity
 
     revision = _bump_revision(system)
+    await db.flush()
+    data = (await _node_payload(node, db))["settings" if resource == "node_settings" else "capabilities"]
     await db.commit()
-    await db.refresh(node)
     return edited(
-        "node",
-        await _node_payload(node, db),
+        resource,
+        data,
         metadata={"revision": revision, "restart_required": True},
     )

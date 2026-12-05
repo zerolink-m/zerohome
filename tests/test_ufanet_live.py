@@ -128,6 +128,8 @@ async def test_cloud_fmp4_with_real_ffmpeg(app, client, cloud, fake_media):
         assert status == [200]
         assert output[4:8] == b'ftyp' and all(box in output for box in (b'moov', b'moof', b'mdat'))
         assert b'provider-secret' not in output and fake_media
+        camera = (await client.get(f'/v1/cams/{cid}', headers=bearer(owner))).json()['data']['cam']
+        assert camera['last_watched'] is not None and camera['last_watched_by'] is None
         async with asyncio.timeout(6):
             while ufanet_live._active:
                 await asyncio.sleep(0.02)
@@ -136,7 +138,7 @@ async def test_cloud_fmp4_with_real_ffmpeg(app, client, cloud, fake_media):
         await stream_manager.stop(cid)
 
 
-async def test_cloud_webrtc_offer_and_frame(app, cloud, fake_media, monkeypatch):
+async def test_cloud_webrtc_offer_and_frame(app, client, cloud, fake_media, monkeypatch):
     cid, owner, stranger, _ = cloud
     assert (await ws_connect(app, cid, stranger))[:2] == (False, 1008)
     assert not fake_media
@@ -155,6 +157,8 @@ async def test_cloud_webrtc_offer_and_frame(app, cloud, fake_media, monkeypatch)
     assert accepted and frames == [(96, 64)] and fake_media
     assert 'm=video' in json.loads(messages[0])['sdp']
     assert 'provider-secret' not in messages[0]
+    camera = (await client.get(f'/v1/cams/{cid}', headers=bearer(owner))).json()['data']['cam']
+    assert camera['last_watched'] is not None and camera['last_watched_by'] == camera['owner']
     assert not ufanet_live._active and not rtc._sessions
 
 

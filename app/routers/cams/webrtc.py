@@ -8,7 +8,7 @@ from app.core.config import settings
 from app.core.rate_limit import PointBudget
 from app.db.session import get_db
 from app.core.errors import AppError
-from app.services import stats_collector, ufanet_live, webrtc_manager
+from app.services import device_activity, stats_collector, ufanet_live, webrtc_manager
 from app.services.cluster.identity import worker_enabled
 
 from app.routers.cams._common import (
@@ -106,6 +106,13 @@ async def webrtc_stream(
         handler.cancel()
 
     access_task = asyncio.create_task(watch_access()) if viewer is not None else None
+    watch_task = None
+    actor = device_activity.actor_id(ctx)
+
+    def on_first_frame() -> None:
+        nonlocal watch_task
+        watch_task = asyncio.create_task(device_activity.cam_watched(id, actor))
+
     relay = None
     stats_collector.record_stream_active("webrtc")
     try:
@@ -113,9 +120,10 @@ async def webrtc_stream(
         print(f"[WebRTC] Creating peer connection...")
         if cloud:
             relay = await ufanet_live.Relay.open(db, cam)
-            await webrtc_manager.create_session(cam, session_id, on_end=on_stream_end, relay=relay)
+            await webrtc_manager.create_session(cam, session_id, on_end=on_stream_end, relay=relay,
+                                                on_first_frame=on_first_frame)
         else:
-            await webrtc_manager.create_session(cam, session_id, on_end=on_stream_end)
+            await webrtc_manager.create_session(cam, session_id, on_end=on_stream_end, on_first_frame=on_first_frame)
         print(f"[WebRTC] Peer connection created")
 
         # Create offer from server side
@@ -203,6 +211,8 @@ async def webrtc_stream(
         finally:
             if relay is not None:
                 await relay.close()
+            if watch_task is not None:
+                await asyncio.shield(watch_task)
         try:
             if revoked:
                 await websocket.close(code=1008, reason="Доступ к камере отозван")

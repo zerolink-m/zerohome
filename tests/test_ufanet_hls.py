@@ -7,7 +7,7 @@ import pytest
 from app.core.config import settings
 from app.models.connection import Connection, ConnectionCredentials, ConnectionResource
 from app.services.connection_sync.ufanet_cameras import materialize_ufanet_cameras
-from tests.conftest import mint_test_token
+from tests.conftest import bearer, mint_test_token
 
 
 @pytest.mark.asyncio
@@ -159,10 +159,18 @@ async def test_cloud_hls_playlist_and_resource(client, mk_user, sessionmaker_, m
     response = await client.get(path)
     assert response.status_code == 200, response.text
     assert 'secret' not in response.text
+    cam_url = f'/v1/cams/{cam_id}'
+    info = (await client.get(cam_url, headers=bearer(token))).json()['data']['cam']
+    assert info['last_watched'] is None
     segment = next(line for line in response.text.splitlines() if not line.startswith('#'))
     resource = await client.get(str(response.url.join(segment)))
     assert resource.status_code == 200, resource.text
     assert resource.content == b'segment'
+    info = (await client.get(cam_url, headers=bearer(token))).json()['data']['cam']
+    if archive:
+        assert info['last_watched'] is None and info['last_watched_by'] is None
+    else:
+        assert info['last_watched'] is not None and info['last_watched_by'] == owner
     assert 'no-store' in resource.headers['cache-control'] or 'no-cache' in resource.headers['cache-control']
     denied = await client.get(path.replace(token, await mint_test_token(other)))
     assert denied.status_code in (403, 404)

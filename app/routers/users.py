@@ -29,6 +29,7 @@ from app.models.user import User
 from app.schemas.user import UserCreate, UserOut, UserPatch
 from app.services import camera_deletion, motion_lifecycle
 from app.services.connection_access import remove_connection_invitations
+from app.services.personalization import remove_device_preferences
 
 router = APIRouter(prefix="/v1/users", tags=["users"])
 
@@ -164,6 +165,8 @@ async def _delete_user_cascade(db: AsyncSession, id: int, user: User) -> list[in
         await camera_deletion.delete_camera(cam, db)
 
     owned_switches = (await db.execute(select(Switch).where(Switch.ownuser == id))).scalars().all()
+    await remove_device_preferences(db, "switches", (switch.id for switch in owned_switches))
+    await remove_device_preferences(db, "connections", (conn.id for conn in owned_connections))
     for switch in owned_switches:
         await db.execute(
             Invitation.__table__.delete().where(

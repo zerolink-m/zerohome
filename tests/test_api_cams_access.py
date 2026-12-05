@@ -286,12 +286,18 @@ async def test_ptz_request_object_and_consecutive_commands(client, mk_user, mk_c
     monkeypatch.setattr("app.routers.cams.stream_ptz.onvif_client.get_status", fake_status)
     r = await client.get(f"/v1/cams/{cid}/ptz", headers=h)
     assert r.json()["data"]["ptz"] == {"pan": 0.1, "tilt": 0.2, "zoom": 0.3}
+    cam = (await client.get(f"/v1/cams/{cid}", headers=h)).json()["data"]["cam"]
+    assert cam["last_used"] is None and cam["last_watched"] is None
     assert (await client.post(f"/v1/cams/{cid}/ptz", headers=h, json={"pan": 1})).json()["code"] == "269"
     assert (await client.post(f"/v1/cams/{cid}/ptz", headers=h, json=req("ptz", {}))).json()["code"] == "269"
     r = await client.post(f"/v1/cams/{cid}/ptz", headers=h, json=req("ptz", {"pan": 0.5}))
     assert r.json()["code"] == "000" and r.json()["data"]["ptz"]["id"] == cid and moved == [(0.5, None, None)]
     r = await client.post(f"/v1/cams/{cid}/ptz", headers=h, json=req("ptz", {"pan": 0.6}))
     assert r.status_code == 200 and moved == [(0.5, None, None), (0.6, None, None)]
+    for path in ("/v1/cams", f"/v1/cams/bulk/{cid}"):
+        cam = (await client.get(path, headers=h)).json()["data"]["cams"][0]
+        assert cam["last_used"] is not None and cam["last_used_by"] == owner
+        assert cam["last_watched"] is None and cam["last_watched_by"] is None
 
 
 async def test_ptz_not_configured_code(client, mk_user, mk_cam):
@@ -304,14 +310,14 @@ async def test_ptz_not_configured_code(client, mk_user, mk_cam):
 async def test_onvif_patch(client, mk_user, mk_cam):
     owner, other = await two_users(mk_user)
     cid = await mk_cam(owner)
-    r = await client.patch(f"/v1/cams/{cid}/onvif", headers=bearer(await tok(owner)),
-                           json=req("onvif", {"onvif_enabled": 1}))
-    assert r.json()["code"] == "002" and r.json()["data"]["onvif"]["onvif_enabled"] == 1
-    r = await client.patch(f"/v1/cams/{cid}/onvif", headers=bearer(await tok(other)),
-                           json=req("onvif", {"onvif_enabled": 0}))
-    assert r.json()["code"] == FORBIDDEN_RESOURCE
-    r = await client.patch(f"/v1/cams/{cid}/onvif", headers=bearer(await tok(owner)),
-                           json=req("onvif", {"onvif_enabled": 5}))
+    r = await client.patch(f"/v1/cams/{cid}", headers=bearer(await tok(owner)),
+                           json=req("cam", {"onvif_enabled": 1}))
+    assert r.json()["code"] == "002" and r.json()["data"]["cam"]["onvif_enabled"] == 1
+    r = await client.patch(f"/v1/cams/{cid}", headers=bearer(await tok(other)),
+                           json=req("cam", {"onvif_enabled": 0}))
+    assert r.json()["code"] == "215"
+    r = await client.patch(f"/v1/cams/{cid}", headers=bearer(await tok(owner)),
+                           json=req("cam", {"onvif_enabled": 5}))
     assert r.json()["code"] == "269"
 
 
@@ -321,16 +327,16 @@ async def test_recording_config_and_list(client, mk_user, mk_cam, db, tmp_path):
     owner = await mk_user("o@x.io")
     h = bearer(await tok(owner))
     cid = await mk_cam(owner)
-    assert (await client.get(f"/v1/cams/{cid}/recording", headers=h)).json()["data"]["recording_config"]["record"] == 0
-    cfg = req("recording_config", {"record": 1, "record_type": "local", "record_metadata": {"local": {"path": str(tmp_path)}}})
-    assert (await client.patch(f"/v1/cams/{cid}/recording", headers=h, json=cfg)).json()["code"] == "386"
+    assert (await client.get(f"/v1/cams/{cid}", headers=h)).json()["data"]["cam"]["record"] == 0
+    cfg = req("cam", {"record": 1, "record_type": "local", "record_metadata": {"local": {"path": str(tmp_path)}}})
+    assert (await client.patch(f"/v1/cams/{cid}", headers=h, json=cfg)).json()["code"] == "386"
     async with db() as s:
         await s.execute(update(User).where(User.id == owner).values(allowrecord=1))
         await s.commit()
-    r = await client.patch(f"/v1/cams/{cid}/recording", headers=h, json=req("recording_config", {"record": 1}))
+    r = await client.patch(f"/v1/cams/{cid}", headers=h, json=req("cam", {"record": 1}))
     assert r.json()["code"] == "269" and "record_type" in r.json()["error"]["fields"]
-    r = await client.patch(f"/v1/cams/{cid}/recording", headers=h, json=cfg)
-    assert r.json()["code"] == "002" and r.json()["data"]["recording_config"]["record_type"] == "local"
+    r = await client.patch(f"/v1/cams/{cid}", headers=h, json=cfg)
+    assert r.json()["code"] == "002" and r.json()["data"]["cam"]["record_type"] == "local"
 
     import os
     for i, name in enumerate(("a.mp4", "b.mp4", "c.mp4")):

@@ -53,6 +53,8 @@ class Switch(Base):
     controlmeta: Mapped[dict | None] = mapped_column("control_metadata", JSON, nullable=True)
     state: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=0, server_default="0")
     state_updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    last_used: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_used_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", name="fk_switches_last_used_by", ondelete="SET NULL"))
     added_by: Mapped[str] = mapped_column(
         Enum("user", "auto", name="switch_added_by"),
         nullable=False,

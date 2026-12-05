@@ -17,7 +17,7 @@ from app.core.errors import (
 from app.core.logging import setup_logging
 from app.core.middleware import CursedMiddleware
 from app.core.rate_limit import start_cleanup_task
-from app.routers import auth, cams, cluster, config, connections, invitations, motion, push_settings, service, sessions, shares, stats, switches, users, webrtc
+from app.routers import auth, cams, cluster, config, connections, invitations, motion, personalization, push_settings, service, sessions, shares, stats, switches, users, webrtc
 from app.services import ingest, warmup
 from app.services.storage import get_storage
 from app.services.runtime_configuration import initialize_runtime_configuration
@@ -171,6 +171,7 @@ def create_app() -> FastAPI:
     app.include_router(connections.router)
     connections.register_connection_list(cursed_api)
     app.include_router(invitations.router)
+    app.include_router(personalization.router)
     app.include_router(shares.router)
     app.include_router(push_settings.router)
     app.include_router(motion.router)

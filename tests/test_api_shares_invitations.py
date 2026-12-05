@@ -25,19 +25,19 @@ async def setup(mk_user, mk_cam):
 
 
 def share_body(cam, **kw):
-    return {"data": {"share": {"device_type": "cams", "device_id": cam, "type": "stream", **kw}}}
+    return {"data": {"sharing": {"device_type": "cams", "device_id": cam, "type": "stream", **kw}}}
 
 
 def _raw(device_type, device_id, type_):
-    return {"data": {"share": {"device_type": device_type, "device_id": device_id, "type": type_}}}
+    return {"data": {"sharing": {"device_type": device_type, "device_id": device_id, "type": type_}}}
 
 
 # ---------------- shares ----------------
 async def test_create_share_default_ttl_and_token_contents(client, setup):
     owner, _, _, cam = setup
-    r = await client.post("/v1/shares", headers=bearer(await tok(owner)), json=share_body(cam))
+    r = await client.post("/v1/sharings", headers=bearer(await tok(owner)), json=share_body(cam))
     assert r.status_code == 201 and r.json()["code"] == "039"
-    d = r.json()["data"]["share"]
+    d = r.json()["data"]["sharing"]
     p = decode_share_token(d["token"])
     assert (p.sha_id, p.user_id, p.type, p.device_type, p.device_id) == (d["id"], owner, "stream", "cams", cam)
     assert p.exp - p.iat == 60  # SHARE_TOKEN_MIN_TTL_SECONDS in tests
@@ -47,71 +47,71 @@ async def test_create_share_default_ttl_and_token_contents(client, setup):
 @pytest.mark.parametrize("ttl", [59, 3601])
 async def test_share_ttl_out_of_range(client, setup, ttl):
     owner, _, _, cam = setup
-    r = await client.post("/v1/shares", headers=bearer(await tok(owner)), json=share_body(cam, ttl_seconds=ttl))
+    r = await client.post("/v1/sharings", headers=bearer(await tok(owner)), json=share_body(cam, ttl_seconds=ttl))
     assert r.json()["code"] == SHARE_INVALID
 
 
 @pytest.mark.parametrize("ttl", [60, 3600])
 async def test_share_ttl_boundaries_ok(client, setup, ttl):
     owner, _, _, cam = setup
-    r = await client.post("/v1/shares", headers=bearer(await tok(owner)), json=share_body(cam, ttl_seconds=ttl))
+    r = await client.post("/v1/sharings", headers=bearer(await tok(owner)), json=share_body(cam, ttl_seconds=ttl))
     assert r.json()["code"] == "039"
 
 
 async def test_share_invalid_type_for_device(client, setup):
     owner, _, _, cam = setup
-    r = await client.post("/v1/shares", headers=bearer(await tok(owner)),
+    r = await client.post("/v1/sharings", headers=bearer(await tok(owner)),
                           json=_raw("cams", cam, "device_use"))
     assert r.json()["code"] == SHARE_INVALID
-    r = await client.post("/v1/shares", headers=bearer(await tok(owner)),
+    r = await client.post("/v1/sharings", headers=bearer(await tok(owner)),
                           json=_raw("switches", 1, "stream"))
     assert r.json()["code"] == SHARE_INVALID
 
 
 async def test_share_validation_filename_rules(client, setup):
     owner, _, _, cam = setup
-    r = await client.post("/v1/shares", headers=bearer(await tok(owner)), json=share_body(cam, filename="x.mp4"))
+    r = await client.post("/v1/sharings", headers=bearer(await tok(owner)), json=share_body(cam, filename="x.mp4"))
     assert r.json()["code"] == "269"
-    r = await client.post("/v1/shares", headers=bearer(await tok(owner)), json=share_body(cam, type="record"))
+    r = await client.post("/v1/sharings", headers=bearer(await tok(owner)), json=share_body(cam, type="record"))
     assert r.json()["code"] == "269"
 
 
 async def test_share_only_owner_or_admin(client, setup):
     owner, other, admin, cam = setup
-    r = await client.post("/v1/shares", headers=bearer(await tok(other)), json=share_body(cam))
+    r = await client.post("/v1/sharings", headers=bearer(await tok(other)), json=share_body(cam))
     assert r.json()["code"] == FORBIDDEN_RESOURCE
-    r = await client.post("/v1/shares", headers=bearer(await tok(admin, "admin")), json=share_body(cam))
+    r = await client.post("/v1/sharings", headers=bearer(await tok(admin, "admin")), json=share_body(cam))
     assert r.json()["code"] == "039"
 
 
 async def test_share_unknown_device(client, setup):
     owner, *_ = setup
-    r = await client.post("/v1/shares", headers=bearer(await tok(owner)), json=share_body(9999))
+    r = await client.post("/v1/sharings", headers=bearer(await tok(owner)), json=share_body(9999))
     assert r.json()["code"] == NOT_FOUND
 
 
 async def test_share_requires_auth(client, setup):
     _, _, _, cam = setup
-    r = await client.post("/v1/shares", json=share_body(cam))
+    r = await client.post("/v1/sharings", json=share_body(cam))
     assert r.json()["code"] == "177"
 
 
 async def test_share_list_get_delete_scoping(client, setup):
     owner, other, admin, cam = setup
-    sid = (await client.post("/v1/shares", headers=bearer(await tok(owner)), json=share_body(cam))).json()["data"]["share"]["id"]
-    assert (await client.get("/v1/shares", headers=bearer(await tok(owner)))).json()["data"]["settings"]["total"] == 1
-    assert (await client.get("/v1/shares", headers=bearer(await tok(other)))).json()["data"]["settings"]["total"] == 0
-    assert (await client.get("/v1/shares", headers=bearer(await tok(admin, "admin")))).json()["data"]["settings"]["total"] == 1
-    assert (await client.get(f"/v1/shares/{sid}", headers=bearer(await tok(other)))).json()["code"] == NOT_FOUND
-    assert (await client.delete(f"/v1/shares/{sid}", headers=bearer(await tok(other)))).json()["code"] == NOT_FOUND
-    assert (await client.delete(f"/v1/shares/{sid}", headers=bearer(await tok(owner)))).json()["code"] == "009"
-    assert (await client.get(f"/v1/shares/{sid}", headers=bearer(await tok(owner)))).json()["code"] == NOT_FOUND
+    sid = (await client.post("/v1/sharings", headers=bearer(await tok(owner)), json=share_body(cam))).json()["data"]["sharing"]["id"]
+    assert (await client.get("/v1/sharings", headers=bearer(await tok(owner)))).json()["data"]["settings"]["total"] == 1
+    assert (await client.get("/v1/sharings", headers=bearer(await tok(other)))).json()["data"]["settings"]["total"] == 0
+    assert (await client.get("/v1/sharings", headers=bearer(await tok(admin, "admin")))).json()["data"]["settings"]["total"] == 1
+    assert (await client.get(f"/v1/sharings/{sid}", headers=bearer(await tok(other)))).json()["code"] == NOT_FOUND
+    assert (await client.delete(f"/v1/sharings/{sid}", headers=bearer(await tok(other)))).json()["code"] == NOT_FOUND
+    assert (await client.delete(f"/v1/sharings/{sid}", headers=bearer(await tok(owner)))).json()["code"] == "009"
+    assert (await client.get(f"/v1/sharings/{sid}", headers=bearer(await tok(owner)))).json()["code"] == NOT_FOUND
 
 
 async def test_share_token_itself_cannot_call_shares_api(client, setup):
     owner, _, _, cam = setup
-    t = (await client.post("/v1/shares", headers=bearer(await tok(owner)), json=share_body(cam))).json()["data"]["share"]["token"]
-    assert (await client.get("/v1/shares", headers=bearer(t))).json()["code"] == "167"
+    t = (await client.post("/v1/sharings", headers=bearer(await tok(owner)), json=share_body(cam))).json()["data"]["sharing"]["token"]
+    assert (await client.get("/v1/sharings", headers=bearer(t))).json()["code"] == "167"
 
 
 # ---------------- invitations ----------------

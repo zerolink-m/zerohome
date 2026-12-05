@@ -50,5 +50,9 @@ class Cam(Base):
     onvif_ptz_enabled: Mapped[int] = mapped_column(
         SmallInteger, nullable=False, default=0, server_default="0"
     )
+    last_used: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_used_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", name="fk_cams_last_used_by", ondelete="SET NULL"))
+    last_watched: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_watched_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", name="fk_cams_last_watched_by", ondelete="SET NULL"))
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     added_at: Mapped[int] = mapped_column(BigInteger, nullable=False)

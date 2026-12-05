@@ -7,21 +7,19 @@ from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.codes import (
-    BAD_GATEWAY, BAD_REQUEST, FORBIDDEN_RESOURCE, OBJECT_NOT_FOUND,
+    BAD_GATEWAY,
     PTZ_NOT_CONFIGURED, SERVER_ERROR,
 )
 from app.core.errors import AppError
 from app.core.introspection import supports
 from app.core.rate_limit import PointBudget, rate_limit
-from app.core.response import edited, single
+from app.core.response import single
 from app.core.security import TokenPayload
 from app.db.session import get_db
-from app.deps.auth import AccessContext, require_access, resolve_stream_access
+from app.deps.auth import AccessContext, resolve_stream_access
 from app.deps.request_body import SingleBody
-from app.models.cams import Cam
-from app.schemas.cams import CamOnvifPatch
 from app.schemas.ptz import PTZCommandIn, PTZPositionOut
-from app.services import onvif_client, snapshot, stats_collector, stream_manager, ufanet_live, ufanet_media
+from app.services import device_activity, onvif_client, snapshot, stats_collector, stream_manager, ufanet_live, ufanet_media
 
 from app.routers.cams._common import (
     _connection_viewer, _get_cam_for_access, _wait_until_view_access_ends, router, single_body_for_route,
@@ -58,7 +56,9 @@ async def _guest_chunks(queue, cam_id: int, viewer: TokenPayload):
 
 
 class _LiveStreamResponse(StreamingResponse):
-    def __init__(self, cam_id, session, queue, viewer: TokenPayload | None = None):
+    def __init__(self, cam_id, session, queue, viewer: TokenPayload | None = None, *, actor: int | None = None):
+        self._actor_id = actor
+        self._watch_task: asyncio.Task | None = None
         chunks = stream_manager.iter_queue(queue) if viewer is None else _guest_chunks(queue, cam_id, viewer)
         headers = None if viewer is None else {"Cache-Control": "no-store"}
         super().__init__(chunks, media_type="video/mp4", headers=headers)
@@ -71,12 +71,19 @@ class _LiveStreamResponse(StreamingResponse):
         finally:
             stats_collector.record_stream_inactive("legacy")
             # Also detach when response startup fails before its iterator runs.
-            await asyncio.shield(stream_manager.detach(self._cam_id, self._session, self._queue))
+            try:
+                await asyncio.shield(stream_manager.detach(self._cam_id, self._session, self._queue))
+            finally:
+                if self._watch_task is not None:
+                    await asyncio.shield(self._watch_task)
 
     async def stream_response(self, send) -> None:
         async def send_with_timeout(message) -> None:
             async with asyncio.timeout(30):
                 await send(message)
+            # The init segment is not video. Subsequent chunks are complete moof+mdat fragments.
+            if self._watch_task is None and message.get("body", b"")[4:8] == b"moof":
+                self._watch_task = asyncio.create_task(device_activity.cam_watched(self._cam_id, self._actor_id))
 
         # Close the body iterator even if a socket write stalls.
         async with aclosing(self.body_iterator):
@@ -110,7 +117,7 @@ async def stream_cam(
             raise AppError(SERVER_ERROR, str(exc)) from exc
         raise
 
-    return _LiveStreamResponse(cam.id, session, queue, _connection_viewer(cam, ctx))
+    return _LiveStreamResponse(cam.id, session, queue, _connection_viewer(cam, ctx), actor=device_activity.actor_id(ctx))
 
 
 @router.get("/{id}/ptz", dependencies=[Depends(rate_limit("cams_read", capacity=60, per_minute=60))])
@@ -140,6 +147,7 @@ async def move_ptz(
 
     cmd = body.obj
     await onvif_client.absolute_move(cam, cmd.pan, cmd.tilt, cmd.zoom)
+    await device_activity.cam_used(id, device_activity.actor_id(ctx))
 
     return single("ptz", {"id": id, "pan": cmd.pan, "tilt": cmd.tilt, "zoom": cmd.zoom})
 
@@ -162,45 +170,3 @@ async def get_live_snapshot(
         return Response(content=jpeg_data, media_type="image/jpeg")
     except snapshot.SnapshotError as exc:
         raise AppError(SERVER_ERROR, str(exc)) from exc
-
-
-@router.patch("/{id}/onvif", dependencies=[Depends(rate_limit("cams_write", capacity=20, per_minute=20))])
-async def update_onvif_settings(
-    id: int,
-    body: SingleBody[CamOnvifPatch] = Depends(single_body_for_route("onvif", CamOnvifPatch)),
-    payload: TokenPayload = Depends(require_access),
-    db: AsyncSession = Depends(get_db),
-):
-    """Update ONVIF settings for a camera. Body: data.onvif = {onvif_enabled?, ...}."""
-    settings_update = body.obj
-
-    cam = await db.get(Cam, id)
-    if cam is None:
-        raise AppError(OBJECT_NOT_FOUND, "Camera not found")
-
-    if cam.connection_resource_id is not None:
-        raise AppError(BAD_REQUEST, "Настройки ONVIF недоступны для облачной камеры")
-
-    if payload.role != "admin" and payload.uid != cam.ownuser:
-        raise AppError(FORBIDDEN_RESOURCE, "Нет доступа к этой камере")
-
-    # Update only provided fields
-    if settings_update.onvif_enabled is not None:
-        cam.onvif_enabled = settings_update.onvif_enabled
-    if settings_update.onvif_snapshot_enabled is not None:
-        cam.onvif_snapshot_enabled = settings_update.onvif_snapshot_enabled
-    if settings_update.onvif_ptz_enabled is not None:
-        cam.onvif_ptz_enabled = settings_update.onvif_ptz_enabled
-
-    cam.updated_at = int(time.time())
-    await db.commit()
-
-    # Invalidate ONVIF cache
-    onvif_client.invalidate(cam.id)
-
-    return edited("onvif", {
-        "id": cam.id,
-        "onvif_enabled": cam.onvif_enabled,
-        "onvif_snapshot_enabled": cam.onvif_snapshot_enabled,
-        "onvif_ptz_enabled": cam.onvif_ptz_enabled,
-    })

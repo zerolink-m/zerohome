@@ -8,29 +8,24 @@ from fastapi.responses import FileResponse, Response
 from sqlalchemy import Integer, String, column
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.codes import FORBIDDEN_RESOURCE, INVALID_QUERY, RECORDING_NOT_ALLOWED, SERVER_ERROR, VALIDATION_ERROR
+from app.core.codes import INVALID_QUERY, SERVER_ERROR, VALIDATION_ERROR
 from app.core.errors import AppError
 from app.core.introspection import declare, supports
 from app.core.rate_limit import PointBudget, rate_limit
-from app.core.response import edited, listing, single
+from app.core.response import listing, single
 from app.core.security import TokenPayload
 from app.core.validation import field_error
 from app.db.session import get_db
 from app.deps.auth import AccessContext, require_access, resolve_record_access
 from app.deps.list_query import ListQuery, list_query
-from app.deps.request_body import SingleBody
-from app.models.user import User
-from app.schemas.cams import CamRecordingOut, CamRecordingPatch
 from app.schemas.recording import RecordingOut
 from app.services import recordings, snapshot
 
 from app.routers.cams._common import (
     _LONG_CACHE_HEADERS,
     _NO_CACHE_HEADERS,
-    _can_manage,
     _get_cam_for_access,
     _get_visible_cam,
-    single_body_for_route,
     router,
 )
 
@@ -107,78 +102,6 @@ def _int_query(name: str, raw: str | None) -> int | None:
     except ValueError:
         raise AppError(INVALID_QUERY, "Invalid query parameters", query={
             name: field_error("must be an integer", type="int", actual_type="string", value=raw)})
-
-
-@router.get("/{id}/recording", dependencies=[Depends(rate_limit("cams_read", capacity=60, per_minute=60))])
-async def get_cam_recording(
-    id: int,
-    payload: TokenPayload = Depends(require_access),
-    db: AsyncSession = Depends(get_db),
-):
-    cam = await _get_visible_cam(id, payload, db)
-    if not _can_manage(cam, payload):
-        raise AppError(FORBIDDEN_RESOURCE, "Настройки записи доступны только владельцу или admin")
-    _require_local_recordings(cam)
-
-    return single(
-        "recording_config",
-        CamRecordingOut(
-            record=cam.record or 0,
-            record_type=cam.record_type,
-            record_metadata=cam.record_meta,
-        ).model_dump(),
-    )
-
-
-@router.patch("/{id}/recording", dependencies=[Depends(rate_limit("cams_write", capacity=20, per_minute=20))])
-async def patch_cam_recording(
-    id: int,
-    body: SingleBody[CamRecordingPatch] = Depends(single_body_for_route("recording_config", CamRecordingPatch)),
-    payload: TokenPayload = Depends(require_access),
-    db: AsyncSession = Depends(get_db),
-):
-    cam = await _get_visible_cam(id, payload, db)
-    if not _can_manage(cam, payload):
-        raise AppError(FORBIDDEN_RESOURCE, "Настройки записи доступны только владельцу или admin")
-    _require_local_recordings(cam)
-
-    user = await db.get(User, payload.uid)
-    if user is None or user.allowrecord != 1:
-        raise AppError(RECORDING_NOT_ALLOWED, "У пользователя не включён флаг allowrecord")
-
-    fields = body.obj.model_dump(exclude_unset=True)
-    record = fields.get("record", cam.record)
-    record_type = fields.get("record_type", cam.record_type)
-    record_metadata = fields.get("record_metadata", cam.record_meta)
-
-    if record == 1:
-        if record_type is None:
-            raise AppError(VALIDATION_ERROR, "Some fields are invalid", fields={
-                "record_type": field_error("is required when record is 1", required=True, type="string")})
-        recordings.validate_record_meta(record_type, record_metadata)
-
-    changed = False
-    for key, value in fields.items():
-        if key == "record_metadata":
-            changed |= cam.record_meta != value
-            cam.record_meta = value
-        else:
-            changed |= getattr(cam, key) != value
-            setattr(cam, key, value)
-    if fields:
-        cam.updated_at = int(time.time())
-
-    await db.commit()
-
-    return edited(
-        "recording_config",
-        CamRecordingOut(
-            record=cam.record or 0,
-            record_type=cam.record_type,
-            record_metadata=cam.record_meta,
-        ).model_dump(),
-        changed=changed,
-    )
 
 
 @router.get("/{id}/recordings", dependencies=[Depends(rate_limit("cams_read", capacity=60, per_minute=60))])

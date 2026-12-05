@@ -175,6 +175,8 @@ class SwitchOutFull(StrictModel):
     control_metadata: dict | None
     state: int
     state_updated_at: int
+    last_used: int | None = None
+    last_used_by: int | None = None
     updated_at: int
     added_at: int
     children: list[SwitchOutFull] | None = None
@@ -187,6 +189,9 @@ class SwitchOutRestricted(StrictModel):
     enabled: int
     control_protocol: str | None
     state: int
+    state_updated_at: int
+    last_used: int | None = None
+    last_used_by: int | None = None
     updated_at: int
     added_at: int
     children: list[SwitchOutRestricted] | None = None

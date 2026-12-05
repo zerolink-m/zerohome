@@ -37,11 +37,8 @@ from app.models.user import User
 from app.schemas.cams import (
     CamCreate,
     CamOutFull,
-    CamOnvifPatch,
     CamOutRestricted,
     CamPatch,
-    CamRecordingOut,
-    CamRecordingPatch,
 )
 from app.schemas.ptz import PTZCommandIn, PTZPositionOut
 from app.schemas.recording import RecordingOut
@@ -127,6 +124,8 @@ def _can_manage(cam: Cam, payload: TokenPayload) -> bool:
 
 
 def _serialize(cam: Cam, payload: TokenPayload) -> dict:
+    activity = dict(last_used=cam.last_used, last_used_by=cam.last_used_by,
+                    last_watched=cam.last_watched, last_watched_by=cam.last_watched_by)
     if payload.role == "admin" or cam.ownuser == payload.uid:
         return CamOutFull(
             id=cam.id,
@@ -153,6 +152,7 @@ def _serialize(cam: Cam, payload: TokenPayload) -> dict:
             onvif_ptz_enabled=cam.onvif_ptz_enabled,
             updated_at=cam.updated_at,
             added_at=cam.added_at,
+            **activity,
         ).model_dump()
     return CamOutRestricted(
         id=cam.id,
@@ -171,6 +171,7 @@ def _serialize(cam: Cam, payload: TokenPayload) -> dict:
         record_type=cam.record_type,
         updated_at=cam.updated_at,
         added_at=cam.added_at,
+        **activity,
     ).model_dump()
 
 

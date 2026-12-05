@@ -41,11 +41,11 @@ async def test_invited_user_forbidden_on_manage_endpoints(client, mk_user, mk_ca
     cid = await mk_cam(owner)
     await _invite(db, cid, "g@x.io")
     h = bearer(await tok(guest))
-    r = await client.get(f"/v1/cams/{cid}/recording", headers=h)
+    r = await client.get(f"/v1/cams/{cid}", headers=h)
+    assert r.status_code == 200 and "record_metadata" not in r.json()["data"]["cam"]
+    r = await client.patch(f"/v1/cams/{cid}", headers=h, json=req("cam", {"record": 0}))
     assert r.status_code == 403 and r.json()["code"] == "189"
-    r = await client.patch(f"/v1/cams/{cid}/recording", headers=h, json=req("recording_config", {"record": 0}))
-    assert r.status_code == 403 and r.json()["code"] == "189"
-    r = await client.patch(f"/v1/cams/{cid}/onvif", headers=h, json=req("onvif", {"onvif_enabled": 1}))
+    r = await client.patch(f"/v1/cams/{cid}", headers=h, json=req("cam", {"onvif_enabled": 1}))
     assert r.status_code == 403 and r.json()["code"] == "189"
     # but the invitee may read PTZ status (control not configured -> 176)
     r = await client.get(f"/v1/cams/{cid}/ptz", headers=h)
@@ -56,11 +56,11 @@ async def test_unknown_cam_codes(client, mk_user):
     h = bearer(await tok(await mk_user("o@x.io")))
     for method, path, body in (
         ("get", "/v1/cams/999/ptz", None),
-        ("get", "/v1/cams/999/recording", None),
+        ("get", "/v1/cams/999", None),
         ("get", "/v1/cams/999/recordings", None),
         ("get", "/v1/cams/999/recordings/a.mp4", None),
-        ("patch", "/v1/cams/999/onvif", req("onvif", {"onvif_enabled": 1})),
-        ("patch", "/v1/cams/999/recording", req("recording_config", {"record": 0})),
+        ("patch", "/v1/cams/999", req("cam", {"onvif_enabled": 1})),
+        ("patch", "/v1/cams/999", req("cam", {"record": 0})),
     ):
         r = await getattr(client, method)(path, headers=h, **({"json": body} if body else {}))
         assert r.status_code == 404 and r.json()["code"] == "215", path
@@ -155,9 +155,9 @@ async def test_record_share_token_gets_only_its_file(client, mk_user, mk_cam, db
     async with db() as s:
         await s.execute(update(User).where(User.id == owner).values(allowrecord=1))
         await s.commit()
-    cfg = req("recording_config", {"record": 1, "record_type": "local",
+    cfg = req("cam", {"record": 1, "record_type": "local",
                                    "record_metadata": {"local": {"path": str(tmp_path)}}})
-    assert (await client.patch(f"/v1/cams/{cid}/recording", headers=h, json=cfg)).json()["code"] == "002"
+    assert (await client.patch(f"/v1/cams/{cid}", headers=h, json=cfg)).json()["code"] == "002"
     (tmp_path / "a.mp4").write_bytes(b"AAA")
     (tmp_path / "b.mp4").write_bytes(b"BBB")
     now = int(time.time())
@@ -187,9 +187,9 @@ async def test_recording_snapshot_error_is_json(client, mk_user, mk_cam, db, tmp
     async with db() as s:
         await s.execute(update(User).where(User.id == owner).values(allowrecord=1))
         await s.commit()
-    cfg = req("recording_config", {"record": 1, "record_type": "local",
+    cfg = req("cam", {"record": 1, "record_type": "local",
                                    "record_metadata": {"local": {"path": str(tmp_path)}}})
-    await client.patch(f"/v1/cams/{cid}/recording", headers=h, json=cfg)
+    await client.patch(f"/v1/cams/{cid}", headers=h, json=cfg)
     (tmp_path / "a.mp4").write_bytes(b"AAA")
 
     async def bad(*a, **k):

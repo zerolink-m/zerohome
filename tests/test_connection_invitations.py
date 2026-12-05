@@ -132,10 +132,10 @@ async def test_connection_acceptance_replaces_only_covered_invites_and_allows_de
     assert (await client.post(ptz_url, headers=guest, json={"data": {"ptz": {"pan": 0.5}}})).status_code == 200
     get_ptz.assert_awaited_once()
     move_ptz.assert_awaited_once()
-    motion_events = await client.get(f"{motion_url}/events", headers=guest)
+    motion_events = await client.get(f"/v1/cams/{camera_id}/motion_events", headers=guest)
     assert motion_events.json()["data"]["motion_events"][0]["id"] == event_id
-    assert (await client.get(f"/v1/motion/events/{event_id}", headers=guest)).status_code == 200
-    assert (await client.delete(f"/v1/motion/events/{event_id}", headers=guest)).status_code == 403
+    assert (await client.get(f"/v1/motion_events/{event_id}", headers=guest)).status_code == 200
+    assert (await client.delete(f"/v1/motion_events/{event_id}", headers=guest)).status_code == 403
     assert (await client.post(f"{motion_url}/stop", headers=guest)).status_code == 403
     for resource, device_id in (("cam", camera_id), ("switch", door_id)):
         path = f"/v1/{resource}s/{device_id}"
@@ -180,7 +180,7 @@ async def test_connection_acceptance_replaces_only_covered_invites_and_allows_de
                  archive_segment, ptz_url):
         assert (await client.get(path, headers=guest)).status_code == 404
     assert (await client.post(open_url, headers=guest)).status_code == 404
-    assert (await client.get(f"{motion_url}/events", headers=guest)).status_code == 403
+    assert (await client.get(f"/v1/cams/{camera_id}/motion_events", headers=guest)).status_code == 403
     open_door.assert_awaited_once()
 
 
@@ -256,14 +256,15 @@ async def test_inherited_switch_state_and_live_stream_revocation(client, account
     for iid in ids.values():
         assert (await client.post(f"/v1/invitations/{iid}/accept", headers=guest)).status_code == 200
 
-    state_url = f"/v1/switches/{switch_id}/state"
-    assert (await client.get(state_url, headers=guest)).json()["data"]["state"]["state"] == 1
+    switch_url = f"/v1/switches/{switch_id}"
+    state_url = f"{switch_url}/state"
+    assert (await client.get(switch_url, headers=guest)).json()["data"]["switch"]["state"] == 1
     set_state = AsyncMock()
     monkeypatch.setattr("app.services.switch_client.set_state", set_state)
     state_update = {"data": {"state": {"state": 0}}}
     response = await client.post(state_url, headers=guest, json=state_update)
     assert response.status_code == 200, response.text
-    assert (await client.get(state_url, headers=guest)).json()["data"]["state"]["state"] == 0
+    assert (await client.get(switch_url, headers=guest)).json()["data"]["switch"]["state"] == 0
     set_state.assert_awaited_once()
 
     monkeypatch.setattr(_common, "_VIEWER_RECHECK_SECONDS", 0.1)
@@ -275,7 +276,7 @@ async def test_inherited_switch_state_and_live_stream_revocation(client, account
     assert (await client.delete(f"/v1/invitations/{ids[connection_id]}", headers=owner)).status_code == 200
     with pytest.raises(StopAsyncIteration):
         await asyncio.wait_for(anext(chunks), timeout=5)
-    assert (await client.get(state_url, headers=guest)).status_code == 200
+    assert (await client.get(switch_url, headers=guest)).status_code == 200
     async with sessionmaker_() as db:
         assert (await db.scalars(select(Invitation.device_id).where(
             Invitation.device_type == "connections",

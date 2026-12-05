@@ -161,11 +161,13 @@ def test_migration_chain():
         ("48700_cluster_motion_control", "48600_ufanet_camera_protocol"),
         ("48800_cluster_rebalance", "48700_cluster_motion_control"),
         ("48900_connection_invitations", "48800_cluster_rebalance"),
+        ("49000_user_personalization", "48900_connection_invitations"),
+        ("49100_device_activity", "49000_user_personalization"),
     ):
         current = script.get_revision(revision)
         assert current.down_revision == previous
         assert len(current.revision) <= 32
-    assert script.get_heads() == ["48900_connection_invitations"]
+    assert script.get_heads() == ["49100_device_activity"]
 
 
 def _settings(**kw):

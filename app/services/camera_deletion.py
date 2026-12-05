@@ -8,6 +8,7 @@ from app.models.invitation import Invitation
 from app.models.sharing import Sharing
 from app.services import hls_manager, motion_lifecycle, onvif_client, stream_manager
 from app.services.ingest import lifecycle as ingest
+from app.services.personalization import remove_device_preferences
 
 
 async def delete_camera(cam: Cam, db: AsyncSession) -> None:
@@ -17,6 +18,7 @@ async def delete_camera(cam: Cam, db: AsyncSession) -> None:
     await db.execute(
         Sharing.__table__.delete().where(Sharing.device_type == "cams", Sharing.device_id == cam.id)
     )
+    await remove_device_preferences(db, "cams", [cam.id])
     await db.delete(cam)
 
 

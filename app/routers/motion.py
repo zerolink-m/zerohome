@@ -90,7 +90,7 @@ async def _request_motion(db: AsyncSession, cam_id: int, paused: bool) -> None:
 
 
 @router.get(
-    "/cams/{cam_id}/motion/events",
+    "/cams/{cam_id}/motion_events",
     dependencies=[Depends(rate_limit("motion_read", capacity=60, per_minute=60))],
 )
 async def get_motion_events(
@@ -111,7 +111,7 @@ async def get_motion_events(
 
 
 @router.get(
-    "/motion/events/{event_id}",
+    "/motion_events/{event_id}",
     dependencies=[Depends(rate_limit("motion_read", capacity=60, per_minute=60))],
 )
 async def get_motion_event(
@@ -131,7 +131,7 @@ async def get_motion_event(
 
 
 @router.get(
-    "/motion/events/{event_id}/photo",
+    "/motion_events/{event_id}/photo",
     dependencies=[Depends(rate_limit("motion_photo", capacity=100, per_minute=60))],
 )
 async def get_motion_event_photo(
@@ -169,7 +169,7 @@ async def get_motion_event_photo(
 
 
 @router.delete(
-    "/motion/events/{event_id}",
+    "/motion_events/{event_id}",
     dependencies=[Depends(rate_limit("motion_write", capacity=30, per_minute=30))],
 )
 async def delete_motion_event(

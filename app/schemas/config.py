@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import Field
+from pydantic import RootModel
 
 from app.schemas.base import StrictModel
 
@@ -50,6 +50,13 @@ class AssignmentOut(StrictModel):
     updated_at: int
 
 
-class NodeConfigurationPatch(StrictModel):
-    settings: dict[str, Any] = Field(default_factory=dict)
-    capabilities: dict[str, dict[str, Any]] = Field(default_factory=dict)
+class NodeSettingsMap(RootModel[dict[str, Any]]):
+    pass
+
+
+class NodeCapabilitiesPatch(RootModel[dict[str, dict[str, Any]]]):
+    pass
+
+
+class NodeCapabilitiesMap(RootModel[dict[str, NodeCapabilityOut]]):
+    pass

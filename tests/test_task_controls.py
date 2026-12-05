@@ -102,7 +102,7 @@ async def test_global_motion_gate_survives_api_settings_changes(
         await db.commit()
     headers = bearer(await mint_test_token(owner))
     # User preferences remain editable, but cannot override the process-wide gate.
-    response = await client.patch(f"/v1/cams/{cam}/push-settings", headers=headers,
+    response = await client.patch(f"/v1/cams/{cam}/push_settings", headers=headers,
         json={"data": {"push_settings": {"motion_detection_enabled": 1}}})
     assert response.status_code == 200
     db_factory = Mock(side_effect=AssertionError("Motion manager touched DB"))

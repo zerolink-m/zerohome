@@ -24,24 +24,24 @@ async def setup(mk_user, mk_cam):
 async def test_shares_list_settings_and_empty(client, setup):
     owner, other, admin, cam = setup
     h = bearer(await tok(owner))
-    r = await client.get("/v1/shares", headers=h)
-    assert r.json()["code"] == "019" and r.json()["data"]["shares"] == []
+    r = await client.get("/v1/sharings", headers=h)
+    assert r.json()["code"] == "019" and r.json()["data"]["sharings"] == []
     assert r.json()["data"]["settings"]["total"] == 0
     for _ in range(3):
-        body = {"data": {"share": {"device_type": "cams", "device_id": cam, "type": "stream"}}}
-        c = await client.post("/v1/shares", headers=h, json=body)
+        body = {"data": {"sharing": {"device_type": "cams", "device_id": cam, "type": "stream"}}}
+        c = await client.post("/v1/sharings", headers=h, json=body)
         assert c.status_code == 201 and c.json()["code"] == "039"
-        assert decode_share_token(c.json()["data"]["share"]["token"])
-    r = await client.get("/v1/shares?limit=2&offset=0&sort_by=id&order=desc", headers=h)
+        assert decode_share_token(c.json()["data"]["sharing"]["token"])
+    r = await client.get("/v1/sharings?limit=2&offset=0&sort_by=id&order=desc", headers=h)
     d = r.json()["data"]
     assert r.json()["code"] == "000" and d["settings"]["total"] == 3 and d["settings"]["limit"] == 2
-    assert len(d["shares"]) == 2 and d["shares"][0]["id"] > d["shares"][1]["id"]
+    assert len(d["sharings"]) == 2 and d["sharings"][0]["id"] > d["sharings"][1]["id"]
     assert "page" not in r.json()["metadata"]
     # other user sees none, admin sees all
-    assert (await client.get("/v1/shares", headers=bearer(await tok(other)))).json()["code"] == "019"
-    assert (await client.get("/v1/shares", headers=bearer(await tok(admin, "admin")))).json()["data"]["settings"]["total"] == 3
+    assert (await client.get("/v1/sharings", headers=bearer(await tok(other)))).json()["code"] == "019"
+    assert (await client.get("/v1/sharings", headers=bearer(await tok(admin, "admin")))).json()["data"]["settings"]["total"] == 3
     # bad limit
-    assert (await client.get("/v1/shares?limit=0", headers=h)).status_code == 400
+    assert (await client.get("/v1/sharings?limit=0", headers=h)).status_code == 400
 
 
 async def test_invitations_list_settings_and_accept_by_admin(client, setup):
@@ -62,21 +62,21 @@ async def test_invitations_list_settings_and_accept_by_admin(client, setup):
     assert (await client.post("/v1/invitations/9999/decline", headers=h)).json()["code"] == "215"
     assert (await client.get("/v1/invitations/9999", headers=h)).json()["code"] == "215"
     assert (await client.delete("/v1/invitations/9999", headers=h)).json()["code"] == "215"
-    assert (await client.get("/v1/shares/9999", headers=h)).json()["code"] == "215"
-    assert (await client.delete("/v1/shares/9999", headers=h)).json()["code"] == "215"
+    assert (await client.get("/v1/sharings/9999", headers=h)).json()["code"] == "215"
+    assert (await client.delete("/v1/sharings/9999", headers=h)).json()["code"] == "215"
 
 
 async def test_post_bodies_must_be_wrapped(client, setup):
     owner, _, _, cam = setup
     h = bearer(await tok(owner))
-    r = await client.post("/v1/shares", headers=h, json={"device_type": "cams", "device_id": cam, "type": "stream"})
+    r = await client.post("/v1/sharings", headers=h, json={"device_type": "cams", "device_id": cam, "type": "stream"})
     assert r.json()["code"] == "269"
     r = await client.post("/v1/invitations", headers=h, json={"device_type": "cams"})
     assert r.json()["code"] == "269"
 
 
 async def test_options_lists(client):
-    for path in ("/v1/shares", "/v1/invitations", "/v1/cams/1/motion/events"):
+    for path in ("/v1/sharings", "/v1/invitations", "/v1/cams/1/motion_events"):
         r = await client.options(path)
         assert "GET" in r.headers["allow"], path
         fns = r.headers["cursed-supported-functions"].split(",")
@@ -93,7 +93,7 @@ async def test_switch_push_settings(client, setup, sessionmaker_):
         s.add(sw)
         await s.commit()
         sid = sw.id
-    url = f"/v1/switches/{sid}/push-settings"
+    url = f"/v1/switches/{sid}/push_settings"
     h = bearer(await tok(owner))
     r = await client.get(url, headers=h)
     assert r.json()["code"] == "000" and r.json()["data"]["push_settings"]["device_type"] == "switches"
@@ -103,7 +103,7 @@ async def test_switch_push_settings(client, setup, sessionmaker_):
     assert r.json()["code"] == "007"
     assert (await client.get(url, headers=bearer(await tok(other)))).json()["code"] == "189"
     assert (await client.get(url, headers=bearer(await tok(admin, "admin")))).json()["code"] == "000"
-    assert (await client.get("/v1/switches/9999/push-settings", headers=h)).json()["code"] == "215"
+    assert (await client.get("/v1/switches/9999/push_settings", headers=h)).json()["code"] == "215"
 
 
 # ---------------- motion photo / admin ----------------
@@ -116,13 +116,13 @@ async def test_motion_photo_missing_and_admin_delete(client, setup, sessionmaker
         await s.commit()
         eid = ev.id
     h = bearer(await tok(owner))
-    r = await client.get(f"/v1/motion/events/{eid}/photo", headers=h)
+    r = await client.get(f"/v1/motion_events/{eid}/photo", headers=h)
     assert r.json()["code"] == "215"
-    assert (await client.get(f"/v1/motion/events/{eid}/photo", headers=bearer(await tok(other)))).json()["code"] == "189"
-    assert (await client.get("/v1/motion/events/9999", headers=h)).json()["code"] == "215"
-    assert (await client.delete("/v1/motion/events/9999", headers=h)).json()["code"] == "215"
+    assert (await client.get(f"/v1/motion_events/{eid}/photo", headers=bearer(await tok(other)))).json()["code"] == "189"
+    assert (await client.get("/v1/motion_events/9999", headers=h)).json()["code"] == "215"
+    assert (await client.delete("/v1/motion_events/9999", headers=h)).json()["code"] == "215"
     assert (await client.get("/v1/cams/9999/motion/status", headers=h)).json()["code"] == "215"
-    r = await client.delete(f"/v1/motion/events/{eid}", headers=bearer(await tok(admin, "admin")))
+    r = await client.delete(f"/v1/motion_events/{eid}", headers=bearer(await tok(admin, "admin")))
     assert r.json()["code"] == "009"
 
 

@@ -120,7 +120,7 @@ async def test_discovery_parameters_auth_and_actual_json(client, mk_user):
     bulk_schema = (await client.get(bulk_options.headers['cursed-schema-url'], headers=headers)).json()['data']['schema']['methods']['DELETE']
     assert not bulk_schema['request']['required']
     assert not any(v['code'] == codes.EMPTY_BODY for variants in bulk_schema['responses'].values() for v in variants)
-    motion_options = await client.options('/v1/cams/42/motion/events', headers=headers)
+    motion_options = await client.options('/v1/cams/42/motion_events', headers=headers)
     motion_shape = (await client.get(motion_options.headers['cursed-schema-url'], headers=headers)).json()['data']['schema']['methods']['GET']
     assert motion_shape['query']['limit']['schema']['default'] == 50
     assert motion_shape['query']['limit']['schema']['maximum'] == 200
@@ -372,21 +372,21 @@ async def test_share_create_and_read_describe_different_secret_fields(client, mk
     uid = await mk_user('share-contract@example.org')
     cam_id = await mk_cam(uid)
     headers = bearer(await mint_test_token(uid))
-    created = await client.post('/v1/shares', headers=headers, json={'data': {'share': {
+    created = await client.post('/v1/sharings', headers=headers, json={'data': {'sharing': {
         'device_type': 'cams', 'device_id': cam_id, 'type': 'stream',
     }}})
     assert created.status_code == 201
-    value = SharingCreateOut.model_validate(created.json()['data']['share'])
+    value = SharingCreateOut.model_validate(created.json()['data']['sharing'])
     assert value.token
-    read = await client.get(f'/v1/shares/{value.id}', headers=headers)
+    read = await client.get(f'/v1/sharings/{value.id}', headers=headers)
     assert read.status_code == 200
-    SharingOut.model_validate(read.json()['data']['share'])
-    assert 'token' not in read.json()['data']['share']
+    SharingOut.model_validate(read.json()['data']['sharing'])
+    assert 'token' not in read.json()['data']['sharing']
     doc = (await client.get('/v1/openapi.json')).json()['paths']
-    create_schema = doc['/v1/shares']['post']['responses']['201']['x-cursedapi-variants'][0]['schema']
-    read_schema = doc['/v1/shares/{id}']['get']['responses']['200']['x-cursedapi-variants'][0]['schema']
-    assert 'token' in create_schema['properties']['data']['properties']['share']['properties']
-    assert 'token' not in read_schema['properties']['data']['properties']['share']['properties']
+    create_schema = doc['/v1/sharings']['post']['responses']['201']['x-cursedapi-variants'][0]['schema']
+    read_schema = doc['/v1/sharings/{id}']['get']['responses']['200']['x-cursedapi-variants'][0]['schema']
+    assert 'token' in create_schema['properties']['data']['properties']['sharing']['properties']
+    assert 'token' not in read_schema['properties']['data']['properties']['sharing']['properties']
 
 
 async def test_local_hls_range_wire_status_and_code_match_contract(client, mk_user, mk_cam, monkeypatch, tmp_path):

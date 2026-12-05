@@ -1,7 +1,7 @@
 import time
 
 from fastapi import APIRouter, Depends, Request
-from sqlalchemy import and_, func, select, or_
+from sqlalchemy import LargeBinary, and_, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -61,10 +61,16 @@ def _to_out(i: Invitation) -> dict:
         updated_at=i.updated_at,
     ).model_dump()
 
+def _email_matches(column, email: str):
+    # Compare normalized bytes so a MySQL accent-insensitive collation cannot
+    # treat distinct recipients as the same account.
+    return cast(func.lower(column), LargeBinary) == email.lower().encode("utf-8")
+
+
 def _recipient_where(user: User):
     return or_(
         Invitation.recipient_id == user.id,
-        and_(Invitation.recipient_id.is_(None), func.lower(Invitation.email) == user.email.lower()),
+        and_(Invitation.recipient_id.is_(None), _email_matches(Invitation.email, user.email)),
     )
 
 
@@ -133,7 +139,7 @@ async def _lock_targets(targets: list[tuple[str, int]], db: AsyncSession) -> Non
 
 
 async def _recipient_by_email(email: str, db: AsyncSession) -> User | None:
-    return await db.scalar(select(User).where(func.lower(User.email) == email.lower()).limit(1)
+    return await db.scalar(select(User).where(_email_matches(User.email, email)).limit(1)
                            .with_for_update().execution_options(populate_existing=True))
 
 
@@ -222,6 +228,26 @@ async def list_invitations(
 
     rows, total = await q.paginate(db, stmt)
     return listing("invitations", [_to_out(i) for i in rows], query=q, total=total)
+
+@router.get("/pending", dependencies=[Depends(rate_limit("invitations_read", capacity=60, per_minute=60))])
+async def list_pending_invitations(
+    request: Request,
+    q: ListQuery = Depends(invitations_query),
+    payload: TokenPayload = Depends(require_access),
+    db: AsyncSession = Depends(get_db),
+):
+    user = await db.get(User, payload.uid)
+    if user is None:
+        raise AppError(OBJECT_NOT_FOUND, "Пользователь не найден")
+    stmt = select(Invitation).where(Invitation.status == "pending", _recipient_where(user))
+    if not q.sort_by:
+        q.sort_by = ["id"]
+        q.raw["sort_by"] = "id"
+        if "order" not in request.query_params:
+            q.order = ["desc"]
+    rows, total = await q.paginate(db, stmt)
+    return listing("invitations", [_to_out(row) for row in rows], query=q, total=total)
+
 
 @router.get("/{id}", dependencies=[Depends(rate_limit("invitations_read", capacity=60, per_minute=60))])
 async def get_invitation(

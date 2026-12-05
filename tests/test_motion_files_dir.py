@@ -49,10 +49,10 @@ async def test_photo_get_and_delete_use_configured_dir(client, mk_user, mk_cam, 
     eid = await _event(sessionmaker_, cam, "p.jpg")
     h = bearer(await mint_test_token(owner, "user"))
 
-    r = await client.get(f"/v1/motion/events/{eid}/photo", headers=h)
+    r = await client.get(f"/v1/motion_events/{eid}/photo", headers=h)
     assert r.status_code == 200 and r.content == b"\xff\xd8jpegdata"
 
-    r = await client.delete(f"/v1/motion/events/{eid}", headers=h)
+    r = await client.delete(f"/v1/motion_events/{eid}", headers=h)
     assert r.json()["code"] == "009"
     assert not photo.exists()
 

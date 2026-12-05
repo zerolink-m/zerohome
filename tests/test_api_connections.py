@@ -171,7 +171,7 @@ async def test_ufanet_edit_replaces_devices_and_revokes_access(client, users, se
         inv = await client.post('/v1/invitations', headers=headers, json={'data': {'invitation': {
             'device_type': kind, 'device_id': device_id, 'email': 't@x.io'}}})
         assert inv.status_code == 201, inv.text
-        share = await client.post('/v1/shares', headers=headers, json={'data': {'share': {
+        share = await client.post('/v1/sharings', headers=headers, json={'data': {'sharing': {
             'device_type': kind, 'device_id': device_id, 'type': 'stream' if kind == 'cams' else 'device_use'}}})
         assert share.status_code == 201, share.text
 

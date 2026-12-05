@@ -22,7 +22,7 @@ from app.models.sharing import Sharing
 from app.schemas.sharing import SharingCreate, SharingCreateOut, SharingOut
 from app.services import recordings
 
-router = APIRouter(prefix="/v1/shares", tags=["shares"])
+router = APIRouter(prefix="/v1/sharings", tags=["sharings"])
 
 MAX_BULK = 100
 
@@ -30,7 +30,7 @@ MAX_BULK = 100
 async def _share_create_body(request: Request) -> SingleBody[SharingCreate]:
     # `partial` is a bulk capability; keep it out of this single-object POST's
     # OPTIONS declaration while retaining the shared v1.2 request parser.
-    return await single_body("share", SharingCreate)(request)
+    return await single_body("sharing", SharingCreate)(request)
 
 
 async def _optional_partial_body(request: Request) -> bool:
@@ -138,7 +138,7 @@ async def list_shares(
         stmt = stmt.where(Sharing.uid == payload.uid)
 
     rows, total = await q.paginate(db, stmt)
-    return listing("shares", [_to_out(s) for s in rows], query=q, total=total)
+    return listing("sharings", [_to_out(s) for s in rows], query=q, total=total)
 
 @router.get("/{id}", dependencies=[Depends(rate_limit("shares_read", capacity=60, per_minute=60))])
 async def get_share(
@@ -147,7 +147,7 @@ async def get_share(
     db: AsyncSession = Depends(get_db),
 ):
     sharing = await _get_visible_share(id, payload, db)
-    return single("share", _to_out(sharing))
+    return single("sharing", _to_out(sharing))
 
 
 @router.get("/bulk/{ids}", dependencies=[Depends(rate_limit("shares_read", capacity=60, per_minute=60))])
@@ -162,7 +162,7 @@ async def get_shares_bulk(
     for sharing_id in id_list:
         sharing = await _get_visible_share(sharing_id, payload, db)
         rows.append(_to_out(sharing))
-    return bulk_listing("shares", rows, requested=len(id_list))
+    return bulk_listing("sharings", rows, requested=len(id_list))
 
 @router.post("", dependencies=[Depends(rate_limit("shares_write", capacity=20, per_minute=20))])
 async def create_share(
@@ -173,12 +173,12 @@ async def create_share(
     sharing, ttl, now = await _build_share(body_.obj, payload, db)
     db.add(sharing)
     await db.commit()
-    return created("share", _share_create_out(sharing, ttl, now, payload.uid))
+    return created("sharing", _share_create_out(sharing, ttl, now, payload.uid))
 
 
 @router.post("/bulk", dependencies=[Depends(rate_limit("shares_write", capacity=20, per_minute=20))])
 async def create_shares_bulk(
-    body: BulkBody[SharingCreate] = Depends(bulk_body("shares", SharingCreate, max_items=MAX_BULK)),
+    body: BulkBody[SharingCreate] = Depends(bulk_body("sharings", SharingCreate, max_items=MAX_BULK)),
     payload: TokenPayload = Depends(require_access),
     db: AsyncSession = Depends(get_db),
 ):
@@ -209,7 +209,7 @@ async def create_shares_bulk(
         succeeded = [_share_create_out(sharing, ttl, now, payload.uid) for sharing, ttl, now in pending]
 
     failed.sort(key=lambda entry: entry["id"])
-    return bulk("shares", succeeded, failed, op="create", partial=partial)
+    return bulk("sharings", succeeded, failed, op="create", partial=partial)
 
 @router.delete("/{id}", dependencies=[Depends(rate_limit("shares_write", capacity=20, per_minute=20))])
 async def delete_share(
@@ -222,7 +222,7 @@ async def delete_share(
     await db.delete(sharing)
     await db.commit()
 
-    return deleted("share", {"id": id})
+    return deleted("sharing", {"id": id})
 
 
 @router.delete("/bulk/{ids}", dependencies=[Depends(rate_limit("shares_write", capacity=20, per_minute=20))])
@@ -251,6 +251,6 @@ async def delete_shares_bulk(
     if not partial_allowed or succeeded:
         await db.commit()
     return bulk(
-        "shares", succeeded, failed, op="delete", partial=partial_allowed,
+        "sharings", succeeded, failed, op="delete", partial=partial_allowed,
         all_failed_code=failed[0].code if failed else None,
     )

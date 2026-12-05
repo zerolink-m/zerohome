@@ -125,7 +125,7 @@ async def _check_device_access(
 
 
 @router.get(
-    "/cams/{cam_id}/push-settings",
+    "/cams/{cam_id}/push_settings",
     dependencies=[Depends(rate_limit("push_settings_read", capacity=60, per_minute=60))],
 )
 async def get_cam_push_settings(
@@ -140,7 +140,7 @@ async def get_cam_push_settings(
 
 
 @router.patch(
-    "/cams/{cam_id}/push-settings",
+    "/cams/{cam_id}/push_settings",
     dependencies=[Depends(rate_limit("push_settings_write", capacity=20, per_minute=20))],
 )
 async def update_cam_push_settings(
@@ -160,7 +160,7 @@ async def update_cam_push_settings(
 
 
 @router.get(
-    "/switches/{switch_id}/push-settings",
+    "/switches/{switch_id}/push_settings",
     dependencies=[Depends(rate_limit("push_settings_read", capacity=60, per_minute=60))],
 )
 async def get_switch_push_settings(
@@ -175,7 +175,7 @@ async def get_switch_push_settings(
 
 
 @router.patch(
-    "/switches/{switch_id}/push-settings",
+    "/switches/{switch_id}/push_settings",
     dependencies=[Depends(rate_limit("push_settings_write", capacity=20, per_minute=20))],
 )
 async def update_switch_push_settings(

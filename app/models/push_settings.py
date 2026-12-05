@@ -11,7 +11,7 @@ class PushSettings(Base):
 
     __tablename__ = "push_settings"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     device_type: Mapped[str] = mapped_column(
         Enum("cams", "switches", name="device_type_enum"), nullable=False

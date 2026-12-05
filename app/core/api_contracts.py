@@ -12,13 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field, RootModel, WithJsonSchema, cr
 from app.core import codes
 from app.core.cursed_api import ResponseSpec, describe_contract
 from app.deps.cursed_crud import AUTH_ERRORS, BODY_ERRORS, CrudContract, DeletedId, IgnoredData, ListQueryContract, error_specs
-from app.routers import auth, cluster, config, invitations, motion, push_settings, shares, stats, switches, users, webrtc
+from app.routers import auth, cluster, config, invitations, motion, personalization, push_settings, shares, stats, switches, users, webrtc
 from app.routers.cams import crud as cams, hls, recordings_routes, stream_ptz
 from app.schemas.auth import LoginRequest, RegisterRequest, TokenOut
-from app.schemas.cams import CamCreate, CamOnvifPatch, CamOutFull, CamOutRestricted, CamPatch, CamRecordingOut, CamRecordingPatch
-from app.schemas.config import AssignmentOut, ConfigOut, NodeConfigurationOut, NodeConfigurationPatch, ServerTimeOut, SettingOut, SettingPatch
+from app.schemas.cams import CamCreate, CamOutFull, CamOutRestricted, CamPatch
+from app.schemas.config import AssignmentOut, ConfigOut, NodeConfigurationOut, NodeSettingsMap, NodeCapabilitiesPatch, NodeCapabilitiesMap, ServerTimeOut, SettingOut, SettingPatch
 from app.schemas.invitation import InvitationCreate, InvitationOut
 from app.schemas.motion import MotionEventResponse
+from app.schemas.personalization import FavoriteCreate, FavoriteOrder, FavoriteOut, FavoritesOut, TileAreaOut, TileLayoutOut, TileLayoutUpdate
 from app.schemas.ptz import PTZCommandIn, PTZPositionOut
 from app.schemas.push_settings import PushSettingsResponse, PushSettingsUpdate
 from app.schemas.recording import RecordingOut
@@ -116,13 +117,6 @@ class PtzMoved(BaseModel):
     pan: float | None
     tilt: float | None
     zoom: float | None
-
-
-class OnvifResult(BaseModel):
-    id: int
-    onvif_enabled: int
-    onvif_snapshot_enabled: int
-    onvif_ptz_enabled: int
 
 
 class OpenResult(BaseModel):
@@ -286,7 +280,7 @@ def register_contracts():
     _action(users.get_current_user, "Данные текущего пользователя", response=UserOut, result_key="user", errors=(codes.OBJECT_NOT_FOUND,))
     _crud(cams, "cam", "cam", "cams", CamRead, CamCreate, CamPatch,
           errors=(codes.OBJECT_NOT_FOUND, codes.FORBIDDEN_RESOURCE),
-          operation_errors={"patch": (codes.IMPORTED_CAMERA_READ_ONLY,),
+          operation_errors={"patch": (codes.IMPORTED_CAMERA_READ_ONLY, codes.RECORDING_NOT_ALLOWED, codes.BAD_REQUEST),
                             "delete": (codes.IMPORTED_CAMERA_DELETE_VIA_CONNECTION,)},
           note="Владелец и admin получают полную запись, включая учётные данные; приглашённый получает ограниченную. Импортированную камеру нельзя изменять и удалять отдельно.",
           names={"list":"list_cams", "create_bulk":"create_cams", "get_bulk":"get_cams_bulk", "patch_bulk":"patch_cams_bulk", "delete_bulk":"delete_cams_bulk"})
@@ -301,11 +295,26 @@ def register_contracts():
           optional_delete_body=True,
           note="Владелец устройства или соединения и admin могут создать приглашение. Адресат или admin могут принять его. Принятое приглашение на соединение даёт просмотр и использование его включённых и доступных устройств, но не изменение настроек или удаление.",
           names={"list":"list_invitations", "create_bulk":"create_invitations_bulk", "get_bulk":"get_invitations_bulk", "delete_bulk":"delete_invitations_bulk"})
-    _crud(shares, "share", "share", "shares", SharingOut, SharingCreate, create_response=SharingCreateOut,
+    _crud(shares, "share", "sharing", "sharings", SharingOut, SharingCreate, create_response=SharingCreateOut,
           errors=(codes.OBJECT_NOT_FOUND, codes.FORBIDDEN_RESOURCE, codes.SHARE_INVALID, codes.RECORDING_NOT_CONFIGURED),
           optional_delete_body=True,
           note="Токен ссылки выдаётся только при создании; последующее чтение его не возвращает. Храните токен как секрет.",
           names={"list":"list_shares", "create_bulk":"create_shares_bulk", "get_bulk":"get_shares_bulk", "delete_bulk":"delete_shares_bulk"})
+    CrudContract("invitation", "invitations", InvitationOut).route(
+        "list", summary="Входящие ожидающие приглашения", errors=(codes.OBJECT_NOT_FOUND,),
+    )(invitations.list_pending_invitations)
+    _action(personalization.list_favorites, "Личное избранное", response=FavoritesOut)
+    _action(personalization.add_favorite, "Добавить в избранное", request=FavoriteCreate, key="favorite",
+            response=FavoriteOut, result_key="favorite", code=codes.CREATED,
+            alternatives=((codes.SUCCESS, "Уже в избранном"),), errors=(codes.OBJECT_NOT_FOUND,))
+    _action(personalization.order_favorites, "Порядок избранного", request=FavoriteOrder, key="favorite_order",
+            response=FavoritesOut, code=codes.EDITED, errors=(codes.OBJECT_NOT_FOUND,))
+    _action(personalization.delete_favorite, "Убрать из избранного", response=DeletedId, result_key="favorite",
+            code=codes.DELETED, errors=(codes.OBJECT_NOT_FOUND,))
+    _action(personalization.get_tile_layout, "Личный порядок плиток", response=TileLayoutOut, result_key="tile_layout")
+    _action(personalization.put_tile_layout, "Сохранить порядок плиток", request=TileLayoutUpdate, key="tile_layout",
+            response=TileAreaOut, result_key="tile_layout", code=codes.EDITED,
+            errors=(codes.VALIDATION_ERROR, codes.OBJECT_NOT_FOUND))
     _action(invitations.accept_invitation, "Принять приглашение", response=InvitationOut, result_key="invitation", code=codes.EDITED,
             alternatives=((codes.NOT_CHANGED, "Приглашение уже принято."),),
             errors=(codes.OBJECT_NOT_FOUND, codes.FORBIDDEN_RESOURCE, codes.INVITATION_ALREADY_EXISTS,
@@ -333,26 +342,27 @@ def register_contracts():
             alternatives=((codes.FRONTEND_UPDATE_AVAILABLE, "Доступно необязательное обновление фронтенда."),),
             errors=(codes.BAD_REQUEST, codes.FRONTEND_UPDATE_NEEDED, codes.ENDPOINT_RATE_LIMITED))
     _action(config.get_supported_streams, "Форматы трансляций, доступные на ноде", response=StreamsData, public=True)
-    for endpoint, name, model in ((config.list_system_settings, "system_setting", SettingOut), (config.list_nodes, "node", NodeConfigurationOut), (cluster.list_assignments, "assignment", AssignmentOut)):
-        plural = {"system_setting":"system_settings", "node":"nodes", "assignment":"assignments"}[name]
+    for endpoint, name, model in ((config.list_system_settings, "global_setting", SettingOut), (config.list_nodes, "node", NodeConfigurationOut), (cluster.list_assignments, "assignment", AssignmentOut)):
+        plural = {"global_setting":"system_settings", "node":"nodes", "assignment":"assignments"}[name]
         CrudContract(name, plural, model).route("list", summary=f"Список: {plural}", description="Доступно администратору.", errors=(codes.FORBIDDEN_ROLE,))(endpoint)
-    _action(config.get_system_setting, "Получить системную настройку", response=SettingOut, result_key="system_setting", errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND), description="Только admin. Ответ содержит сохранённое значение и текущую ревизию в metadata.revision.")
-    _action(config.update_system_setting, "Обновить системную настройку", request=SettingPatch, key="setting", response=SettingOut, result_key="system_setting", code=codes.EDITED,
+    _action(config.get_system_setting, "Получить системную настройку", response=SettingOut, result_key="global_setting", errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND), description="Только admin. Ответ содержит сохранённое значение и текущую ревизию в metadata.revision.")
+    _action(config.update_system_setting, "Обновить системную настройку", request=SettingPatch, key="global_setting", response=SettingOut, result_key="global_setting", code=codes.EDITED,
             errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND), description="Только admin. Ответ содержит сохранённое значение. metadata содержит revision и restart_required.")
     _action(config.get_node, "Получить настройки и возможности ноды", response=NodeConfigurationOut, result_key="node", errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND))
-    _action(config.update_node, "Изменить настройки и возможности ноды", request=NodeConfigurationPatch, key="node", response=NodeConfigurationOut, result_key="node", code=codes.EDITED,
-            errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND, codes.UNKNOWN_FIELD), description="Только admin. metadata содержит revision и restart_required.")
+    for get, patch, name, request, response in (
+        (config.get_node_settings, config.update_node_settings, "node_settings", NodeSettingsMap, NodeSettingsMap),
+        (config.get_node_capabilities, config.update_node_capabilities, "node_capabilities", NodeCapabilitiesPatch, NodeCapabilitiesMap),
+    ):
+        _action(get, f"Получить {name}", response=response, result_key=name,
+                errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND))
+        _action(patch, f"Изменить {name}", request=request, key=name, response=response, result_key=name,
+                code=codes.EDITED, errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND, codes.UNKNOWN_FIELD, codes.VALIDATION_ERROR))
     _action(cluster.get_cluster, "Состояние кластера", response=ClusterResult, result_key="cluster", errors=(codes.FORBIDDEN_ROLE,), description="Только admin; показывает ноды, назначения и ресурсы без владельца.")
     _action(cluster.get_assignment, "Получить назначение функции", response=AssignmentOut, result_key="assignment", errors=(codes.FORBIDDEN_ROLE, codes.OBJECT_NOT_FOUND))
 
     _action(stream_ptz.get_ptz, "Получить позицию PTZ", response=PTZPositionOut, result_key="ptz", errors=(codes.OBJECT_NOT_FOUND, codes.PTZ_NOT_CONFIGURED, codes.ONVIF_CAMERA_AUTH_REJECTED, codes.ONVIF_CAMERA_TIMEOUT, codes.EXTERNAL_API_UNAVAILABLE))
     _action(stream_ptz.move_ptz, "Передать команду PTZ", request=PTZCommandIn, key="ptz", response=PtzMoved, result_key="ptz", errors=(codes.BAD_REQUEST, codes.OBJECT_NOT_FOUND, codes.PTZ_NOT_CONFIGURED, codes.ONVIF_CAMERA_AUTH_REJECTED, codes.ONVIF_CAMERA_TIMEOUT, codes.EXTERNAL_API_UNAVAILABLE),
             request_example={"ptz": {"pan": 0.25, "tilt": 0.0}}, examples={"id": 1, "pan": 0.25, "tilt": 0.0, "zoom": None})
-    _action(stream_ptz.update_onvif_settings, "Обновить настройки ONVIF", request=CamOnvifPatch, key="onvif", response=OnvifResult, result_key="onvif", code=codes.EDITED,
-            errors=(codes.BAD_REQUEST, codes.OBJECT_NOT_FOUND, codes.FORBIDDEN_RESOURCE))
-    _action(recordings_routes.get_cam_recording, "Получить настройки записи камеры", response=CamRecordingOut, result_key="recording_config", errors=(codes.OBJECT_NOT_FOUND, codes.FORBIDDEN_RESOURCE, codes.VALIDATION_ERROR))
-    _action(recordings_routes.patch_cam_recording, "Изменить настройки записи камеры", request=CamRecordingPatch, key="recording_config", response=CamRecordingOut, result_key="recording_config", code=codes.EDITED,
-            alternatives=((codes.NOT_CHANGED, "Настройки не изменились."),), errors=(codes.BAD_REQUEST, codes.OBJECT_NOT_FOUND, codes.FORBIDDEN_RESOURCE, codes.RECORDING_NOT_ALLOWED))
     CrudContract("recording", "recordings", RecordingOut).route("list", summary="Список записей камеры", description="Фильтры from и to задаются в секундах Unix; записи локальные.", request_query=RecordingsQuery, errors=(codes.OBJECT_NOT_FOUND, codes.VALIDATION_ERROR, codes.RECORDING_NOT_CONFIGURED))(recordings_routes.list_cam_recordings)
     _action(recordings_routes.get_cam_recording_meta, "Получить сведения о записи", response=RecordingOut, result_key="recording", errors=(codes.OBJECT_NOT_FOUND, codes.VALIDATION_ERROR, codes.RECORDING_NOT_CONFIGURED))
 
@@ -366,7 +376,6 @@ def register_contracts():
     _raw(hls.get_ufanet_archive_resource, "Получить ресурс HLS облачного архива", ("application/octet-stream", "*/*"), errors=(codes.BAD_REQUEST, codes.INVALID_QUERY, codes.QUERY_REQUIRED, codes.FILE_NOT_FOUND, codes.SERVER_ERROR), description="Нужен access-токен сессии, share-токен не подходит. Content-Type задаёт провайдер; application/octet-stream — запасной вариант. Передайте те же start и duration, что для плейлиста.")
     _raw(motion.get_motion_event_photo, "Получить JPEG события движения", ("image/jpeg",), file_range=True, errors=(codes.FORBIDDEN_RESOURCE,), description="Range поддерживается только для старых локальных фото; объектное хранилище отдаёт ответ целиком.")
 
-    _action(switches.get_switch_state, "Получить состояние выключателя", response=SwitchStateOut, result_key="state", errors=(codes.OBJECT_NOT_FOUND, codes.VALIDATION_ERROR))
     _action(switches.set_switch_state, "Установить состояние выключателя", request=SwitchStateIn, key="state", response=SwitchStateOut, result_key="state", errors=(codes.BAD_REQUEST, codes.FORBIDDEN_RESOURCE, codes.OBJECT_NOT_FOUND, codes.VALIDATION_ERROR, codes.SERVER_ERROR))
     _action(switches.open_switch, "Открыть СКУД", response=OpenResult, result_key="open", errors=(codes.OBJECT_NOT_FOUND, codes.FORBIDDEN_RESOURCE, codes.VALIDATION_ERROR, codes.BAD_GATEWAY))
     for endpoint in (push_settings.get_cam_push_settings, push_settings.get_switch_push_settings):

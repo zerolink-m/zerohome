@@ -2,17 +2,9 @@ from tests.conftest import mint_test_token
 import time
 
 import pytest
-from sqlalchemy import BigInteger
-from sqlalchemy.ext.compiler import compiles
 
 from app.models.motion_event import MotionEvent
 from tests.conftest import bearer
-
-
-@compiles(BigInteger, "sqlite")
-def _bigint_as_integer(type_, compiler, **kw):
-    # SQLite only autoincrements INTEGER PRIMARY KEY (push_settings / motion_events use BigInteger ids)
-    return "INTEGER"
 
 
 async def tok(uid, role="user"):
@@ -31,7 +23,7 @@ async def setup(mk_user, mk_cam):
 # ---------------- push settings ----------------
 async def test_push_settings_get_and_patch(client, setup):
     owner, other, _, cam = setup
-    url = f"/v1/cams/{cam}/push-settings"
+    url = f"/v1/cams/{cam}/push_settings"
     r = await client.get(url, headers=bearer(await tok(owner)))
     assert r.status_code == 200 and r.json()["code"] == "000"
     ps = r.json()["data"]["push_settings"]
@@ -48,7 +40,7 @@ async def test_push_settings_get_and_patch(client, setup):
 
 async def test_push_settings_validation_and_access(client, setup):
     owner, other, _, cam = setup
-    url = f"/v1/cams/{cam}/push-settings"
+    url = f"/v1/cams/{cam}/push_settings"
     r = await client.patch(url, headers=bearer(await tok(owner)), json={"enabled": 0})
     assert r.json()["code"] == "269"
     r = await client.patch(url, headers=bearer(await tok(owner)),
@@ -58,7 +50,7 @@ async def test_push_settings_validation_and_access(client, setup):
                            json={"data": {"push_settings": {"bogus": 1}}})
     assert r.json()["code"] == "269"
     assert (await client.get(url, headers=bearer(await tok(other)))).json()["code"] == "189"
-    assert (await client.get("/v1/cams/9999/push-settings", headers=bearer(await tok(owner)))).json()["code"] == "215"
+    assert (await client.get("/v1/cams/9999/push_settings", headers=bearer(await tok(owner)))).json()["code"] == "215"
 
 
 # ---------------- motion ----------------
@@ -77,31 +69,31 @@ async def events(sessionmaker_, setup):
 async def test_motion_events_list_get_delete(client, setup, events):
     owner, other, _, cam = setup
     h = bearer(await tok(owner))
-    r = await client.get(f"/v1/cams/{cam}/motion/events", headers=h)
+    r = await client.get(f"/v1/cams/{cam}/motion_events", headers=h)
     d = r.json()["data"]
     assert r.json()["code"] == "000" and d["settings"]["total"] == 3
     times = [e["detected_at"] for e in d["motion_events"]]
     assert times == sorted(times, reverse=True)  # newest first by default
 
-    r = await client.get(f"/v1/cams/{cam}/motion/events?search=person&search_column=object_type&search_method=equals", headers=h)
+    r = await client.get(f"/v1/cams/{cam}/motion_events?search=person&search_column=object_type&search_method=equals", headers=h)
     assert r.json()["data"]["settings"]["total"] == 2
 
     eid = d["motion_events"][0]["id"]
-    r = await client.get(f"/v1/motion/events/{eid}", headers=h)
+    r = await client.get(f"/v1/motion_events/{eid}", headers=h)
     assert r.json()["data"]["motion_event"]["id"] == eid
-    assert (await client.get(f"/v1/motion/events/{eid}", headers=bearer(await tok(other)))).json()["code"] == "189"
+    assert (await client.get(f"/v1/motion_events/{eid}", headers=bearer(await tok(other)))).json()["code"] == "189"
 
-    assert (await client.delete(f"/v1/motion/events/{eid}", headers=bearer(await tok(other)))).json()["code"] == "189"
-    r = await client.delete(f"/v1/motion/events/{eid}", headers=h)
+    assert (await client.delete(f"/v1/motion_events/{eid}", headers=bearer(await tok(other)))).json()["code"] == "189"
+    r = await client.delete(f"/v1/motion_events/{eid}", headers=h)
     assert r.json()["code"] == "009" and r.json()["data"]["motion_event"] == {"id": eid}
-    assert (await client.get(f"/v1/motion/events/{eid}", headers=h)).json()["code"] == "215"
+    assert (await client.get(f"/v1/motion_events/{eid}", headers=h)).json()["code"] == "215"
 
 
 async def test_motion_events_empty_and_bad_limit(client, setup):
     owner, _, _, cam = setup
-    r = await client.get(f"/v1/cams/{cam}/motion/events", headers=bearer(await tok(owner)))
+    r = await client.get(f"/v1/cams/{cam}/motion_events", headers=bearer(await tok(owner)))
     assert r.json()["code"] == "019" and r.json()["data"]["motion_events"] == []
-    r = await client.get(f"/v1/cams/{cam}/motion/events?limit=500", headers=bearer(await tok(owner)))
+    r = await client.get(f"/v1/cams/{cam}/motion_events?limit=500", headers=bearer(await tok(owner)))
     assert r.json()["code"] == "158"
 
 
@@ -162,7 +154,7 @@ async def test_cluster_motion_control_changes_shared_desired_state(client, setup
         await db.commit()
     h = bearer(await tok(owner))
     prefs = {"data": {"push_settings": {"motion_detection_enabled": 1}}}
-    assert (await client.patch(f"/v1/cams/{cam}/push-settings", headers=h, json=prefs)).status_code == 200
+    assert (await client.patch(f"/v1/cams/{cam}/push_settings", headers=h, json=prefs)).status_code == 200
     path = f"/v1/cams/{cam}/motion"
     initial = await client.get(f"{path}/status", headers=h)
     assert initial.json()["data"]["motion"]["is_active"] is True

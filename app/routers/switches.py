@@ -40,8 +40,9 @@ from app.schemas.switch import (
     SwitchStateIn,
     SwitchStateOut,
 )
-from app.services import custom_switch_http, notify_queue, switch_client
+from app.services import custom_switch_http, device_activity, notify_queue, switch_client
 from app.services.connection_access import switch_connection_access
+from app.services.personalization import remove_device_preferences
 
 router = APIRouter(prefix="/v1/switches", tags=["switches"])
 
@@ -104,8 +105,8 @@ def _can_manage(switch: Switch, payload: TokenPayload) -> bool:
     return payload.role == "admin" or switch.ownuser == payload.uid
 
 
-def _serialize(switch: Switch, payload: TokenPayload) -> dict:
-    if payload.role == "admin" or switch.ownuser == payload.uid:
+def _serialize(switch: Switch, payload: TokenPayload | None) -> dict:
+    if payload is not None and _can_manage(switch, payload):
         return SwitchOutFull(
             id=switch.id,
             owner=switch.ownuser,
@@ -116,6 +117,8 @@ def _serialize(switch: Switch, payload: TokenPayload) -> dict:
             control_metadata=switch.controlmeta,
             state=switch.state,
             state_updated_at=switch.state_updated_at,
+            last_used=switch.last_used,
+            last_used_by=switch.last_used_by,
             updated_at=switch.updated_at,
             added_at=switch.added_at,
         ).model_dump()
@@ -126,6 +129,9 @@ def _serialize(switch: Switch, payload: TokenPayload) -> dict:
         enabled=switch.enabled,
         control_protocol=switch.control_proto,
         state=switch.state,
+        state_updated_at=switch.state_updated_at,
+        last_used=switch.last_used,
+        last_used_by=switch.last_used_by,
         updated_at=switch.updated_at,
         added_at=switch.added_at,
     ).model_dump()
@@ -254,6 +260,7 @@ async def _delete_switch_row(switch: Switch, payload: TokenPayload, db: AsyncSes
     await db.execute(
         Sharing.__table__.delete().where(Sharing.device_type == "switches", Sharing.device_id == switch.id)
     )
+    await remove_device_preferences(db, "switches", [switch.id])
     await db.delete(switch)
 
 
@@ -318,10 +325,24 @@ async def get_switches_bulk(
 declare(get_switches_bulk, "bulk")
 
 
-@router.get("/{switch_id}", dependencies=[Depends(rate_limit("switches_read", capacity=60, per_minute=60))])
-async def get_switch(switch_id: int, payload: TokenPayload = Depends(require_access), db: AsyncSession = Depends(get_db)):
-    switch = await _get_visible_switch(switch_id, payload, db, allow_connection=True)
-    return single("switch", await _with_children(_serialize(switch, payload), switch, payload, db))
+async def _switch_read_access(
+    switch_id: int, request: Request, db: AsyncSession = Depends(get_db),
+) -> AccessContext:
+    return await resolve_device_use_access(switch_id, request, request.headers.get("authorization"),
+                                           request.query_params.get("token"), db)
+
+
+@router.get("/{switch_id}", dependencies=[Depends(rate_limit("switches_state_read", capacity=300, per_minute=300))])
+async def get_switch(switch_id: int, ctx: AccessContext = Depends(_switch_read_access), db: AsyncSession = Depends(get_db)):
+    switch = await _get_switch_for_access(switch_id, ctx, db, allow_connection=True)
+    data = _serialize(switch, ctx.payload)
+    if ctx.payload is not None:
+        data = await _with_children(data, switch, ctx.payload, db)
+    else:
+        # A share token is scoped to this exact switch, not its children.
+        for field in ("last_used", "last_used_by"):
+            data[field] = None
+    return single("switch", data)
 
 
 # --- create --------------------------------------------------------------------
@@ -577,22 +598,9 @@ async def open_switch(id: int, ctx: AccessContext = Depends(resolve_device_use_a
                     await connection_handle.invalidate()
     if not opened:
         raise AppError(BAD_GATEWAY, "Ufanet отклонил открытие СКУД")
+    await db.rollback()  # Release the row locks before using a separate activity transaction.
+    await device_activity.switch_used(id, device_activity.actor_id(ctx))
     return single("open", {"success": True})
-
-
-@router.get(
-    "/{id}/state",
-    dependencies=[Depends(rate_limit("switches_state_read", capacity=300, per_minute=300))],
-)
-async def get_switch_state(
-    id: int,  # name fixed by resolve_device_use_access (path param `id`)
-    ctx: AccessContext = Depends(resolve_device_use_access),
-    db: AsyncSession = Depends(get_db),
-):
-    switch = await _get_switch_for_access(id, ctx, db, allow_connection=True)
-    if switch.control_proto == "ufanet-smart-home":
-        raise AppError(VALIDATION_ERROR, "СКУД не поддерживает получение состояния")
-    return single("state", SwitchStateOut(state=switch.state, state_updated_at=switch.state_updated_at).model_dump())
 
 
 @router.post(
@@ -662,5 +670,6 @@ async def set_switch_state(
             master.state_updated_at = now
 
     await db.commit()
+    await device_activity.switch_used(id, device_activity.actor_id(ctx))
 
     return single("state", SwitchStateOut(state=switch.state, state_updated_at=switch.state_updated_at).model_dump())

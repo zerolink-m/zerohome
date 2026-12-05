@@ -59,6 +59,7 @@ from app.schemas.connection import (
 )
 from app.services import connection_sync, tuya_client_pool, tuya_events
 from app.services.connection_access import accepted_connection_invitation, remove_connection_invitations
+from app.services.personalization import remove_device_preferences
 
 router = APIRouter(prefix="/v1/connections", tags=["connections"])
 
@@ -276,8 +277,9 @@ async def _delete_conn_row(conn: Connection, payload: TokenPayload, db: AsyncSes
     del_meta = conn.meta or {}
     key = (del_meta.get("access_id"), del_meta.get("endpoint"), del_meta.get("access_secret"))
 
-    await _delete_connection_devices(conn, db)
+    await _delete_connection_devices(conn, db, remove_switches=True)
     await remove_connection_invitations(db, conn.id)
+    await remove_device_preferences(db, "connections", [conn.id])
     await db.delete(conn)
     return key
 
@@ -316,8 +318,10 @@ async def _delete_connection_devices(conn: Connection, db: AsyncSession, *, remo
             Sharing.device_type == "cams", Sharing.device_id.in_(camera_ids)))
 
     if auto_switch_ids and (remove_switches or conn.provider == "ufanet-smart-home"):
+        await remove_device_preferences(db, "switches", auto_switch_ids)
         await db.execute(Switch.__table__.delete().where(Switch.id.in_(auto_switch_ids)))
     if camera_ids:
+        await remove_device_preferences(db, "cams", camera_ids)
         await db.execute(Cam.__table__.delete().where(Cam.id.in_(camera_ids)))
     await db.execute(ConnectionResource.__table__.delete().where(ConnectionResource.connection_id == conn.id))
 

@@ -56,7 +56,7 @@ async def create_session(
     cam: Cam,
     session_id: str,
     on_end: Callable[[RTSPVideoStreamTrack], None] | None = None,
-    *, relay: Relay | None = None,
+    *, relay: Relay | None = None, on_first_frame: Callable[[], None] | None = None,
 ) -> RTCPeerConnection:
     """Create new WebRTC peer connection for a camera.
 
@@ -79,6 +79,8 @@ async def create_session(
         video_track = RTSPVideoStreamTrack(_build_rtsp_url(cam), cam_id=cam.id, on_end=on_end, audio=with_audio)
     else:
         video_track = RTSPVideoStreamTrack('', cam_id=cam.id, on_end=on_end, relay=relay)
+
+    video_track.on_first_frame = on_first_frame
 
     # Add track with sendonly transceiver
     pc.addTransceiver(video_track, direction="sendonly")

@@ -5,6 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.codes import (
+    RECORDING_NOT_ALLOWED,
     FORBIDDEN_RESOURCE, IMPORTED_CAMERA_DELETE_VIA_CONNECTION, IMPORTED_CAMERA_READ_ONLY,
     OBJECT_NOT_FOUND, VALIDATION_ERROR,
 )
@@ -20,8 +21,9 @@ from app.deps.ids import parse_ids
 from app.deps.list_query import ListQuery, list_query
 from app.deps.request_body import BulkBody, SingleBody, bulk_body
 from app.models.cams import Cam
+from app.models.user import User
 from app.schemas.cams import CamCreate, CamPatch
-from app.services import camera_deletion, hls_manager, motion_lifecycle, notify_queue, onvif_client, stream_manager
+from app.services import camera_deletion, hls_manager, motion_lifecycle, notify_queue, onvif_client, recordings, stream_manager
 from app.services.ingest import lifecycle as ingest
 
 from app.routers.cams._common import (
@@ -40,6 +42,7 @@ from app.routers.cams._common import (
 _cams_query = list_query(sortable=CAM_LIST_COLUMNS, searchable=CAM_LIST_COLUMNS)
 
 _FIELD_MAPPING = {
+    "record_metadata": "record_meta",
     "protocol": "proto",
     "address": "addr",
     "control_protocol": "control_proto",
@@ -87,12 +90,30 @@ def _new_cam(body: CamCreate, uid: int, now: int) -> Cam:
     )
 
 
+_RECORD_FIELDS = {"record", "record_type", "record_metadata"}
+_ONVIF_FLAGS = {"onvif_enabled", "onvif_snapshot_enabled", "onvif_ptz_enabled"}
+
+
+async def _validate_recording_patch(cam: Cam, patch: CamPatch, payload: TokenPayload, db: AsyncSession) -> None:
+    if not (_RECORD_FIELDS & patch.model_fields_set):
+        return
+    user = await db.get(User, payload.uid)
+    if user is None or user.allowrecord != 1:
+        raise AppError(RECORDING_NOT_ALLOWED, "У пользователя не включён флаг allowrecord")
+    fields = patch.model_dump(exclude_unset=True)
+    if fields.get("record", cam.record) == 1:
+        record_type = fields.get("record_type", cam.record_type)
+        if record_type is None:
+            raise AppError(VALIDATION_ERROR, "Some fields are invalid", fields={
+                "record_type": field_error("is required when record is 1", required=True, type="string")})
+        recordings.validate_record_meta(record_type, fields.get("record_metadata", cam.record_meta))
+
+
 def _apply_patch(cam: Cam, body: CamPatch) -> tuple[bool, bool, bool, bool]:
     """Set the explicitly passed fields. -> (changed, control_touched, notify_enabled, source_changed)."""
-    data = body.model_dump()
-    fields = {key: data[key] for key in body.model_fields_set}
+    fields = body.model_dump(exclude_unset=True)
 
-    control_touched = any(f in fields for f in CONTROL_FIELDS)
+    control_touched = any(f in CONTROL_FIELDS or f in _ONVIF_FLAGS for f in fields)
     notify_enabled = fields.get("notify") == 1 and cam.notify != 1
     changed = False
     source_changed = False
@@ -227,8 +248,11 @@ async def patch_cams_bulk(
         else:
             try:
                 _ensure_imported_cam_read_only(cam)
+                await _validate_recording_patch(cam, item.obj, payload, db)
             except AppError as exc:
-                failures.append((cam_id, exc.code, exc.message))
+                if not body.partial_allowed and not failures:
+                    raise
+                failures.append((cam_id, exc.code, exc.error_object()))
             else:
                 work.append((cam, item.obj))
     _bulk_reject(failures, body.partial_allowed)
@@ -322,6 +346,7 @@ async def patch_cam(
     if not _can_manage(cam, payload):
         raise AppError(FORBIDDEN_RESOURCE, "Изменение камеры доступно только владельцу или admin")
     _ensure_imported_cam_read_only(cam)
+    await _validate_recording_patch(cam, body.obj, payload, db)
 
     changed, control_touched, notify_enabled, source_changed = _apply_patch(cam, body.obj)
     if notify_enabled:

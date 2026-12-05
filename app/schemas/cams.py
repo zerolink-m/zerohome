@@ -30,8 +30,17 @@ class CamCreate(StrictModel):
     control_password: str | None = Field(default=None, max_length=128)
 
 
+class CamRecordingLocalMeta(StrictModel):
+    path: str = Field(min_length=1, max_length=1024)
+
+
+class CamRecordingMeta(StrictModel):
+    local: CamRecordingLocalMeta | None = None
+
+
 class CamPatch(NonNullablePatch, StrictModel):
-    non_nullable = ("name", "enabled", "notify", "protocol", "address", "port", "path", "username", "password")
+    non_nullable = ("name", "enabled", "notify", "protocol", "address", "port", "path", "username", "password",
+                    "record", "onvif_enabled", "onvif_snapshot_enabled", "onvif_ptz_enabled")
 
     name: str | None = Field(default=None, max_length=255)
     enabled: Literal[0, 1] | None = None
@@ -47,6 +56,13 @@ class CamPatch(NonNullablePatch, StrictModel):
     control_port: int | None = Field(default=None, ge=1, le=65535)
     control_username: str | None = Field(default=None, max_length=255)
     control_password: str | None = Field(default=None, max_length=128)
+
+    record: Literal[0, 1] | None = None
+    record_type: Literal["local"] | None = None
+    record_metadata: CamRecordingMeta | None = None
+    onvif_enabled: Literal[0, 1] | None = None
+    onvif_snapshot_enabled: Literal[0, 1] | None = None
+    onvif_ptz_enabled: Literal[0, 1] | None = None
 
 
 class CamOutFull(StrictModel):
@@ -72,6 +88,10 @@ class CamOutFull(StrictModel):
     record: int
     record_type: str | None
     record_metadata: dict | None
+    last_used: int | None = None
+    last_used_by: int | None = None
+    last_watched: int | None = None
+    last_watched_by: int | None = None
     updated_at: int
     added_at: int
 
@@ -91,35 +111,9 @@ class CamOutRestricted(StrictModel):
     onvif_ptz_enabled: int
     record: int
     record_type: str | None
+    last_used: int | None = None
+    last_used_by: int | None = None
+    last_watched: int | None = None
+    last_watched_by: int | None = None
     updated_at: int
     added_at: int
-
-
-class CamRecordingLocalMeta(StrictModel):
-    path: str = Field(min_length=1, max_length=1024)
-
-
-class CamRecordingMeta(StrictModel):
-    local: CamRecordingLocalMeta | None = None
-
-
-class CamRecordingPatch(NonNullablePatch, StrictModel):
-    non_nullable = ("record",)
-
-    record: Literal[0, 1] | None = None
-    record_type: Literal["local"] | None = None
-    record_metadata: CamRecordingMeta | None = None
-
-
-class CamRecordingOut(StrictModel):
-    record: int
-    record_type: str | None
-    record_metadata: dict | None
-
-
-class CamOnvifPatch(NonNullablePatch, StrictModel):
-    non_nullable = ("onvif_enabled", "onvif_snapshot_enabled", "onvif_ptz_enabled")
-
-    onvif_enabled: Literal[0, 1] | None = None
-    onvif_snapshot_enabled: Literal[0, 1] | None = None
-    onvif_ptz_enabled: Literal[0, 1] | None = None

@@ -3,7 +3,7 @@ from tests.conftest import mint_test_token
 import pytest
 from pydantic import ValidationError
 
-from app.schemas.cams import CamOnvifPatch, CamPatch, CamRecordingPatch
+from app.schemas.cams import CamPatch
 from app.schemas.connection import ConnectionPatch
 from app.schemas.motion import ONVIFSettingsUpdate
 from app.schemas.push_settings import PushSettingsUpdate
@@ -12,9 +12,7 @@ from app.schemas.user import UserPatch
 from tests.conftest import bearer
 
 NON_NULLABLE = {
-    CamPatch: ["name", "enabled", "notify", "protocol", "address", "port", "path", "username", "password"],
-    CamOnvifPatch: ["onvif_enabled", "onvif_snapshot_enabled", "onvif_ptz_enabled"],
-    CamRecordingPatch: ["record"],
+    CamPatch: ["name", "enabled", "notify", "protocol", "address", "port", "path", "username", "password", "record", "onvif_enabled", "onvif_snapshot_enabled", "onvif_ptz_enabled"],
     ConnectionPatch: ["name", "enabled", "meta"],
     UserPatch: ["name", "surname", "email", "password", "role", "motion_detection_allowed", "local_connections_allowed"],
     SwitchPatch: ["name", "enabled", "notify", "control_protocol", "control_metadata"],
@@ -22,8 +20,7 @@ NON_NULLABLE = {
     ONVIFSettingsUpdate: list(ONVIFSettingsUpdate.model_fields),
 }
 NULLABLE = {
-    CamPatch: ["control_protocol", "control_address", "control_port", "control_username", "control_password"],
-    CamRecordingPatch: ["record_type", "record_metadata"],
+    CamPatch: ["control_protocol", "control_address", "control_port", "control_username", "control_password", "record_type", "record_metadata"],
     UserPatch: ["allow_record", "allow_tuya_local"],
 }
 
@@ -59,7 +56,7 @@ async def test_http_patch_null_gives_109_not_500(client, mk_user, mk_cam):
         r = await client.patch(f"/v1/cams/{cid}", headers=h, json=req("cam", {field: None}))
         assert r.status_code == 422 and r.json()["code"] == "269", (field, r.text)
         assert field in r.json()["error"]["fields"]
-    r = await client.patch(f"/v1/cams/{cid}/onvif", headers=h, json=req("onvif", {"onvif_enabled": None}))
+    r = await client.patch(f"/v1/cams/{cid}", headers=h, json=req("cam", {"onvif_enabled": None}))
     assert r.json()["code"] == "269"
     # nullable control_* may be cleared
     r = await client.patch(f"/v1/cams/{cid}", headers=h, json=req("cam", {"control_address": None}))

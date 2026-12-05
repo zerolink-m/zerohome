@@ -121,29 +121,29 @@ async def runtime_client():
 async def test_global_runtime_requires_admin_and_returns_stored_values(runtime_client):
     client, db = runtime_client
     admin = {"x-test-role": "admin"}
-    got = await client.get("/v1/system-settings/JWT_SECRET_SHARE", headers=admin)
+    got = await client.get("/v1/global_settings/JWT_SECRET_SHARE", headers=admin)
     assert got.status_code == 200
     assert got.json()["metadata"]["revision"] == 3
     stored = {"key": "JWT_SECRET_SHARE", "value": "do-not-return-this"}
-    assert got.json()["data"]["system_setting"] == stored
+    assert got.json()["data"]["global_setting"] == stored
     assert got.headers["cache-control"] == "private, no-store"
-    assert (await client.get("/v1/system-settings/JWT_SECRET_SHARE")).json()["code"] == "186"
-    listed = await client.get("/v1/system-settings", headers=admin)
-    assert stored in listed.json()["data"]["system_settings"]
+    assert (await client.get("/v1/global_settings/JWT_SECRET_SHARE")).json()["code"] == "186"
+    listed = await client.get("/v1/global_settings", headers=admin)
+    assert stored in listed.json()["data"]["global_settings"]
     assert listed.headers["cache-control"] == "private, no-store"
-    assert (await client.get("/v1/system-settings")).json()["code"] == "186"
+    assert (await client.get("/v1/global_settings")).json()["code"] == "186"
 
-    path = "/v1/system-settings/MOTION_DETECTION_ENABLED"
+    path = "/v1/global_settings/MOTION_DETECTION_ENABLED"
     raw = await client.patch(path, headers=admin, json={"MOTION_DETECTION_ENABLED": False})
     assert raw.json()["code"] == "269"
 
     patched = await client.patch(
         path, headers=admin,
-        json={"data": {"setting": {"value": False}},
+        json={"data": {"global_setting": {"value": False}},
               "options": {"partial_allowed": False}},
     )
     assert patched.status_code == 200
-    assert patched.json()["data"]["system_setting"] == {"key": "MOTION_DETECTION_ENABLED", "value": False}
+    assert patched.json()["data"]["global_setting"] == {"key": "MOTION_DETECTION_ENABLED", "value": False}
     assert {key: patched.json()["metadata"][key] for key in ("revision", "restart_required")} == {
         "revision": 4, "restart_required": True,
     }
@@ -163,22 +163,21 @@ async def test_node_runtime_get_and_patch_use_cursedapi_envelope(runtime_client)
     assert got.json()["data"]["node"]["settings"]["CACHE_DIR"] == "/cache"
     assert got.json()["data"]["node"]["capabilities"]["motion"]["enabled"] is True
 
-    raw = await client.patch(path, headers=headers,
-                             json={"capabilities": {"motion": {"enabled": False}}})
+    settings_path = f"{path}/node_settings"
+    cap_path = f"{path}/node_capabilities"
+    assert (await client.get(settings_path, headers=headers)).json()["data"]["node_settings"]["CACHE_DIR"] == "/cache"
+    assert (await client.get(cap_path, headers=headers)).json()["data"]["node_capabilities"]["motion"]["enabled"] is True
+    raw = await client.patch(cap_path, headers=headers, json={"capabilities": {"motion": {"enabled": False}}})
     assert raw.json()["code"] == "269"
-
-    patched = await client.patch(
-        path, headers=headers,
-        json={"data": {"node": {
-            "settings": {"CACHE_DIR": "/srv/cache"},
-            "capabilities": {"motion": {"enabled": False, "capacity": 0}},
-        }}},
-    )
-    assert patched.status_code == 200
-    assert patched.json()["data"]["node"]["settings"]["CACHE_DIR"] == "/srv/cache"
-    assert patched.json()["data"]["node"]["capabilities"]["motion"]["enabled"] is False
+    saved = await client.patch(settings_path, headers=headers, json={"data": {"node_settings": {"CACHE_DIR": "/srv/cache"}}})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["data"]["node_settings"]["CACHE_DIR"] == "/srv/cache"
+    assert saved.json()["metadata"]["revision"] == 4
+    patched = await client.patch(cap_path, headers=headers, json={"data": {"node_capabilities": {"motion": {"enabled": False, "capacity": 0}}}})
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["data"]["node_capabilities"]["motion"]["enabled"] is False
     assert {key: patched.json()["metadata"][key] for key in ("revision", "restart_required")} == {
-        "revision": 4, "restart_required": True,
+        "revision": 5, "restart_required": True,
     }
     assert db.node_settings["CACHE_DIR"].value == "/srv/cache"
     assert db.capabilities["motion"].enabled is False
@@ -195,17 +194,17 @@ async def test_runtime_changes_are_validated_against_both_persisted_scopes(runti
     monkeypatch.setattr(settings, "CLUSTER_ENABLED", False)
     monkeypatch.setattr(settings, "CLUSTER_SECRET", "")
     headers = {"x-test-role": "admin"}
-    node_path = "/v1/nodes/api-test-node"
-    cluster_path = "/v1/system-settings/CLUSTER_ENABLED"
+    node_path = "/v1/nodes/api-test-node/node_settings"
+    cluster_path = "/v1/global_settings/CLUSTER_ENABLED"
 
     def node_body(**values):
-        return {"data": {"node": {"settings": values}}}
+        return {"data": {"node_settings": values}}
 
     assert (await client.patch(node_path, headers=headers,
                                json=node_body(CLUSTER_MEDIA_PORT=0))).status_code == 422
     assert (await client.patch(node_path, headers=headers,
                                json=node_body(CLUSTER_MEDIA_HOST="0.0.0.0"))).status_code == 200
-    enable = {"data": {"setting": {"value": True}}}
+    enable = {"data": {"global_setting": {"value": True}}}
     assert (await client.patch(cluster_path, headers=headers, json=enable)).status_code == 422
 
     assert (await client.patch(node_path, headers=headers,

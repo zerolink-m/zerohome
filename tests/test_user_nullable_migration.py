@@ -27,9 +27,11 @@ def test_revision_follows_runtime_configuration_and_is_in_head_history():
     revision = script.get_revision("48000_user_nullable_settings")
 
     assert revision.down_revision == "47900_runtime_configuration"
-    assert script.get_heads() == ["48900_connection_invitations"]
+    assert script.get_heads() == ["49100_device_activity"]
     descendants = list(script.iterate_revisions("head", revision.revision))
     assert [item.revision for item in descendants] == [
+        "49100_device_activity",
+        "49000_user_personalization",
         "48900_connection_invitations",
         "48800_cluster_rebalance",
         "48700_cluster_motion_control",

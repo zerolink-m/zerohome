@@ -30,8 +30,8 @@ async def test_materialized_skud_open(client, mk_user, sessionmaker_, monkeypatc
         return True
     monkeypatch.setattr('app.services.ufanet_open.open_shared', fake_open)
     headers = bearer(await mint_test_token(owner))
-    response = await client.get(f'/v1/switches/{switch_id}/state', headers=headers)
-    assert response.status_code != 200
+    response = await client.get(f'/v1/switches/{switch_id}', headers=headers)
+    assert response.status_code == 200
     response = await client.post(f'/v1/switches/{switch_id}/state', headers=headers, json={'data': {'state': {'state': 1}}})
     assert response.status_code != 200
     started = asyncio.Event()
@@ -68,14 +68,18 @@ async def test_materialized_skud_open(client, mk_user, sessionmaker_, monkeypatc
     assert (await client.post(f'/v1/switches/{switch_id}/open', headers=other_headers)).status_code == 404
     assert (await client.post(f'/v1/invitations/{invitation_id}/accept', headers=other_headers)).status_code == 200
     assert (await client.post(f'/v1/switches/{switch_id}/open', headers=other_headers)).status_code == 200
-    share = await client.post('/v1/shares', headers=headers, json={'data': {'share': {
+    action = (await client.get(f'/v1/switches/{switch_id}', headers=headers)).json()['data']['switch']
+    assert action['last_used'] is not None and action['last_used_by'] == other
+    share = await client.post('/v1/sharings', headers=headers, json={'data': {'sharing': {
         'device_type': 'switches', 'device_id': switch_id, 'type': 'device_use',
     }}})
     assert share.status_code == 201, share.text
-    share_data = share.json()['data']['share']
+    share_data = share.json()['data']['sharing']
     share_headers = bearer(share_data['token'])
     assert (await client.post(f'/v1/switches/{switch_id}/open', headers=share_headers)).status_code == 200
-    assert (await client.delete(f"/v1/shares/{share_data['id']}", headers=headers)).status_code == 200
+    action = (await client.get(f'/v1/switches/{switch_id}', headers=headers)).json()['data']['switch']
+    assert action['last_used'] is not None and action['last_used_by'] is None
+    assert (await client.delete(f"/v1/sharings/{share_data['id']}", headers=headers)).status_code == 200
     assert (await client.post(f'/v1/switches/{switch_id}/open', headers=share_headers)).status_code != 200
     assert len(calls) == 3
 

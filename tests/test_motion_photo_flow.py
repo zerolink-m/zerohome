@@ -118,9 +118,9 @@ async def test_legacy_event_served_from_photo_filename(
         await db.commit()
         event_id = event.id
     headers = bearer(await mint_test_token(owner, "user"))
-    response = await client.get(f"/v1/motion/events/{event_id}/photo", headers=headers)
+    response = await client.get(f"/v1/motion_events/{event_id}/photo", headers=headers)
     assert response.status_code == 200 and response.content == b"\xff\xd8legacy"
-    body = (await client.get(f"/v1/motion/events/{event_id}", headers=headers)).json()
+    body = (await client.get(f"/v1/motion_events/{event_id}", headers=headers)).json()
     assert body["data"]["motion_event"]["photo_filename"] == "old.jpg"
     assert "photo_key" not in str(body) and "photo_state" not in str(body)
 
@@ -143,13 +143,13 @@ async def test_photo_key_roundtrip_hides_key_from_api(
         await db.commit()
         event_id = event.id
     headers = bearer(await mint_test_token(owner, "user"))
-    photo = await client.get(f"/v1/motion/events/{event_id}/photo", headers=headers)
+    photo = await client.get(f"/v1/motion_events/{event_id}/photo", headers=headers)
     assert photo.status_code == 200 and photo.content == b"\xff\xd8new"
     # The legacy path was never written; the bytes came from the object key.
     assert not (tmp_path / str(cam) / "p.jpg").exists()
-    body = (await client.get(f"/v1/motion/events/{event_id}", headers=headers)).text
+    body = (await client.get(f"/v1/motion_events/{event_id}", headers=headers)).text
     assert "photo_key" not in body and "photo_state" not in body
-    deleted = await client.delete(f"/v1/motion/events/{event_id}", headers=headers)
+    deleted = await client.delete(f"/v1/motion_events/{event_id}", headers=headers)
     assert deleted.json()["code"] == "009"
     assert await storage.get(f"motion/{cam}/p.jpg") is None
 

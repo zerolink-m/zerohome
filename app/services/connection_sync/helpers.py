@@ -13,6 +13,7 @@ from app.models.invitation import Invitation
 from app.models.sharing import Sharing
 from app.models.switch import Switch
 from app.services import tuya_client_pool
+from app.services.personalization import remove_device_preferences
 from app.services.tuya import Function, Specifications, TuyaError
 
 logger = logging.getLogger("app.services.connection_sync")
@@ -24,13 +25,8 @@ _TUYA_ALLOWED_CATEGORIES = frozenset({"kg", "cz"})
 
 
 async def _cleanup_orphan_shares(db, device_id: int) -> None:
-    """Remove invitations/sharings for a switch we're about to delete.
-
-    Polymorphic (device_type, device_id) has no FK to `switches.id`, so no
-    cascade fires. Doing this before the switch itself gets deleted keeps the
-    tables in sync even if the switch DELETE later fails and rolls back —
-    they'd just point at a nonexistent device_id, same as if the sharing
-    row was never created."""
+    """Remove polymorphic references in the same transaction as switch deletion."""
+    await remove_device_preferences(db, "switches", [device_id])
     await db.execute(
         delete(Invitation).where(
             Invitation.device_type == "switches", Invitation.device_id == device_id

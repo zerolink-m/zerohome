@@ -3,6 +3,7 @@ from urllib.parse import quote, urlencode
 from fastapi import Depends, Header, Query, Request
 from fastapi.responses import FileResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.background import BackgroundTask
 
 from app.core.codes import BAD_REQUEST, FILE_NOT_FOUND, OBJECT_NOT_FOUND, SERVER_ERROR
 from app.core.config import settings
@@ -11,7 +12,7 @@ from app.core.introspection import supports
 from app.core.rate_limit import PointBudget
 from app.db.session import get_db
 from app.deps.auth import AccessContext, require_access_qs, resolve_stream_access
-from app.services import hls_manager, ufanet_media
+from app.services import device_activity, hls_manager, ufanet_media
 from app.services.cluster.identity import worker_enabled
 
 from app.routers.cams._common import _LONG_CACHE_HEADERS, _NO_CACHE_HEADERS, _get_cam_for_access, _get_visible_cam, router
@@ -177,7 +178,9 @@ async def get_hls_segment(
             raise
         except Exception as exc:
             raise AppError(SERVER_ERROR, "Ucams segment unavailable") from exc
-        return Response(content=data, media_type=content_type.split(';', 1)[0] or 'application/octet-stream', headers=_NO_CACHE_HEADERS)
+        return Response(content=data, media_type=content_type.split(';', 1)[0] or 'application/octet-stream',
+                        headers=_NO_CACHE_HEADERS,
+                        background=BackgroundTask(device_activity.hls_watched, id, ctx) if data else None)
     try:
         session = await hls_manager.get_or_create_session(cam)
     except hls_manager.HLSStreamError as exc:
@@ -196,6 +199,7 @@ async def get_hls_segment(
         segment_path,
         media_type="video/mp2t",
         headers=_LONG_CACHE_HEADERS,
+        background=BackgroundTask(device_activity.hls_watched, id, ctx),
     )
 
 
