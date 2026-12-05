@@ -99,6 +99,11 @@ def app(sessionmaker_, monkeypatch):
 
     application.dependency_overrides[get_db] = _get_db
     monkeypatch.setattr(db_session, "AsyncSessionLocal", sessionmaker_)
+    # Each in-memory database starts its camera and session IDs over. Keep the
+    # HLS de-duplication cache from sharing those IDs across test applications.
+    from collections import OrderedDict
+    from app.services import device_activity
+    monkeypatch.setattr(device_activity, "_hls_viewers", OrderedDict())
     return application
 
 
