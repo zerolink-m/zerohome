@@ -119,7 +119,7 @@ async def get_ptz(
     ctx: AccessContext = Depends(resolve_stream_access),
     db: AsyncSession = Depends(get_db),
 ):
-    cam = await _get_cam_for_access(id, ctx, db)
+    cam = await _get_cam_for_access(id, ctx, db, allow_connection=True)
     if cam.control_proto is None:
         raise AppError(PTZ_NOT_CONFIGURED, "У камеры не задан control_proto — PTZ недоступен")
 
@@ -134,7 +134,7 @@ async def move_ptz(
     ctx: AccessContext = Depends(resolve_stream_access),
     db: AsyncSession = Depends(get_db),
 ):
-    cam = await _get_cam_for_access(id, ctx, db)
+    cam = await _get_cam_for_access(id, ctx, db, allow_connection=True)
     if cam.control_proto is None:
         raise AppError(PTZ_NOT_CONFIGURED, "У камеры не задан control_proto — PTZ недоступен")
 

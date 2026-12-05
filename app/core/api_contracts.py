@@ -299,7 +299,7 @@ def register_contracts():
           operation_errors={"create": (codes.INVITATION_INVALID, codes.INVITATION_ALREADY_EXISTS,
                                        codes.INVITATION_OWNER_FORBIDDEN)},
           optional_delete_body=True,
-          note="Владелец устройства или соединения и admin могут создать приглашение. Адресат или admin могут принять его. Приглашение на соединение даёт просмотр его устройств.",
+          note="Владелец устройства или соединения и admin могут создать приглашение. Адресат или admin могут принять его. Принятое приглашение на соединение даёт просмотр и использование его включённых и доступных устройств, но не изменение настроек или удаление.",
           names={"list":"list_invitations", "create_bulk":"create_invitations_bulk", "get_bulk":"get_invitations_bulk", "delete_bulk":"delete_invitations_bulk"})
     _crud(shares, "share", "share", "shares", SharingOut, SharingCreate, create_response=SharingCreateOut,
           errors=(codes.OBJECT_NOT_FOUND, codes.FORBIDDEN_RESOURCE, codes.SHARE_INVALID, codes.RECORDING_NOT_CONFIGURED),

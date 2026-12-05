@@ -497,7 +497,7 @@ async def delete_switch(
 async def open_switch(id: int, ctx: AccessContext = Depends(resolve_device_use_access), db: AsyncSession = Depends(get_db)):
     from app.services.ufanet_open import open_shared
 
-    switch = await _get_switch_for_access(id, ctx, db)
+    switch = await _get_switch_for_access(id, ctx, db, allow_connection=True)
     if not switch.enabled or switch.control_proto != "ufanet-smart-home" or not switch.connection_id or not switch.external_id:
         raise AppError(VALIDATION_ERROR, "Устройство недоступно для открытия")
     connection = await db.get(Connection, switch.connection_id)
@@ -558,7 +558,7 @@ async def open_switch(id: int, ctx: AccessContext = Depends(resolve_device_use_a
                     or (resource.capabilities or {}).get("open") is not True):
                 raise AppError(VALIDATION_ERROR, "Подключение или СКУД недоступны для открытия")
             if ctx.payload is not None:
-                await _get_visible_switch(id, ctx.payload, db)
+                await _get_visible_switch(id, ctx.payload, db, allow_connection=True)
             elif await db.get(Sharing, ctx.share.sha_id, populate_existing=True) is None:
                 raise AppError(FORBIDDEN_RESOURCE, "Ссылка доступа отозвана")
             values = credentials.credentials
@@ -605,11 +605,18 @@ async def set_switch_state(
     ctx: AccessContext = Depends(resolve_device_use_access),
     db: AsyncSession = Depends(get_db),
 ):
-    switch = await _get_switch_for_access(id, ctx, db)
+    switch = await _get_switch_for_access(id, ctx, db, allow_connection=True)
     if switch.control_proto == "tuya_cloud" and switch.connection_id is not None:
-        connection = await db.get(Connection, switch.connection_id, with_for_update=True)
+        connection_id = switch.connection_id
+        # Like SKUD opening, recheck access under the connection lock so a
+        # concurrent invitation revocation cannot leave stale guest access.
+        await db.rollback()
+        connection = await db.get(Connection, connection_id, with_for_update=True)
         if connection is None or connection.enabled != 1:
             raise AppError(OBJECT_NOT_FOUND, "Подключение устройства отключено")
+        switch = await _get_switch_for_access(id, ctx, db, allow_connection=True)
+        if switch.connection_id != connection_id or switch.control_proto != "tuya_cloud":
+            raise AppError(OBJECT_NOT_FOUND, "Подключение устройства изменилось")
     if switch.control_proto == "ufanet-smart-home":
         raise AppError(VALIDATION_ERROR, "СКУД не поддерживает изменение состояния")
     new_state = body.obj.state

@@ -24,6 +24,7 @@ from app.schemas.motion import MotionEventResponse
 from app.services import motion_detection
 from app.services import storage as storage_layer
 from app.services.cluster.runner import request_reconcile
+from app.services.connection_access import camera_connection_access
 from app.services.motion_detection.manager import eligible_preferences
 
 router = APIRouter(prefix="/v1", tags=["motion"])
@@ -46,7 +47,12 @@ async def _check_cam_access(db: AsyncSession, cam_id: int, user_id: int, is_admi
 
     # Accepted invitees intentionally retain access to motion history while a camera is disabled.
     if not is_admin and cam.ownuser != user_id:
-        # Check if user has invitation
+        if cam.connection_resource_id is not None and await db.scalar(
+            select(Cam.id).where(Cam.id == cam_id, Cam.enabled == 1, camera_connection_access(user_id))
+        ) is not None:
+            return cam
+
+        # Check if user has a direct invitation
         from app.models.invitation import Invitation
         stmt = select(Invitation).where(
             Invitation.device_type == "cams",

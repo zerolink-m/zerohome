@@ -104,7 +104,7 @@ async def get_ufanet_archive_playlist(
 ):
     if not settings.HLS_ENABLED:
         raise AppError(BAD_REQUEST, "HLS стриминг отключен")
-    cam = await _get_visible_cam(id, payload, db)
+    cam = await _get_visible_cam(id, payload, db, allow_connection=True)
     if cam.connection_resource_id is None:
         raise AppError(OBJECT_NOT_FOUND, "Cloud archive not available")
     await HLS_ARCHIVE_BUDGET.charge(request, 1)
@@ -128,7 +128,7 @@ async def get_ufanet_archive_resource(
 ):
     if not settings.HLS_ENABLED:
         raise AppError(BAD_REQUEST, "HLS стриминг отключен")
-    cam = await _get_visible_cam(id, payload, db)
+    cam = await _get_visible_cam(id, payload, db, allow_connection=True)
     if cam.connection_resource_id is None:
         raise AppError(FILE_NOT_FOUND, "Resource not found")
     await HLS_ARCHIVE_BUDGET.charge(request, 1)

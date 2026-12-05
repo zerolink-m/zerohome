@@ -6,8 +6,10 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.security import TokenPayload
-from app.models.connection import Connection, ConnectionResource
+from app.models.cams import Cam
+from app.models.connection import Connection, ConnectionCredentials, ConnectionResource
 from app.models.invitation import Invitation
+from app.models.motion_event import MotionEvent
 from app.models.switch import Switch
 from app.models.user import User
 from app.routers.cams import _common, webrtc
@@ -71,7 +73,7 @@ async def home(accounts, sessionmaker_):
         return connection.id, camera.id, door.id
 
 
-async def test_connection_acceptance_replaces_only_covered_invites_and_stays_read_only(
+async def test_connection_acceptance_replaces_only_covered_invites_and_allows_device_use(
     client, accounts, home, sessionmaker_, mk_cam, monkeypatch,
 ):
     owner, guest, _, uid, _ = accounts
@@ -102,9 +104,44 @@ async def test_connection_acceptance_replaces_only_covered_invites_and_stays_rea
         assert connection["meta"] == {} and connection["last_sync_error"] is None
     assert (await client.get(f"/v1/cams/{camera_id}", headers=guest)).status_code == 200
     assert (await client.get(f"/v1/switches/{door_id}", headers=guest)).status_code == 200
-    assert (await client.post(f"/v1/switches/{door_id}/open", headers=guest)).status_code == 404
-    assert (await client.get(f"/v1/cams/{camera_id}/recordings", headers=guest)).status_code == 404
-    assert (await client.get(f"/v1/cams/{camera_id}/ptz", headers=guest)).status_code == 404
+    async with sessionmaker_() as db:
+        db.add(ConnectionCredentials(connection_id=connection_id, credentials={
+            "contract": "001", "password": "hidden",
+        }, updated_at=1))
+        # Imported Ufanet cameras do not normally advertise PTZ; enable it on
+        # this fixture to exercise authorization independently of hardware.
+        (await db.get(Cam, camera_id)).control_proto = "onvif"
+        event = MotionEvent(cam_id=camera_id, detected_at=1, object_type="person", confidence=0.9,
+                            object_size=10, photo_filename="person.jpg")
+        db.add(event)
+        await db.flush()
+        event_id = event.id
+        await db.commit()
+    open_door = AsyncMock(return_value=True)
+    get_ptz = AsyncMock(return_value={"pan": 0, "tilt": 0, "zoom": 0})
+    move_ptz = AsyncMock()
+    monkeypatch.setattr("app.services.ufanet_open.open_shared", open_door)
+    monkeypatch.setattr("app.services.onvif_client.get_status", get_ptz)
+    monkeypatch.setattr("app.services.onvif_client.absolute_move", move_ptz)
+    open_url = f"/v1/switches/{door_id}/open"
+    ptz_url = f"/v1/cams/{camera_id}/ptz"
+    motion_url = f"/v1/cams/{camera_id}/motion"
+    assert (await client.post(open_url, headers=guest)).status_code == 200
+    open_door.assert_awaited_once_with("001", "hidden", "Door")
+    assert (await client.get(ptz_url, headers=guest)).status_code == 200
+    assert (await client.post(ptz_url, headers=guest, json={"data": {"ptz": {"pan": 0.5}}})).status_code == 200
+    get_ptz.assert_awaited_once()
+    move_ptz.assert_awaited_once()
+    motion_events = await client.get(f"{motion_url}/events", headers=guest)
+    assert motion_events.json()["data"]["motion_events"][0]["id"] == event_id
+    assert (await client.get(f"/v1/motion/events/{event_id}", headers=guest)).status_code == 200
+    assert (await client.delete(f"/v1/motion/events/{event_id}", headers=guest)).status_code == 403
+    assert (await client.post(f"{motion_url}/stop", headers=guest)).status_code == 403
+    for resource, device_id in (("cam", camera_id), ("switch", door_id)):
+        path = f"/v1/{resource}s/{device_id}"
+        update = {"data": {resource: {"name": "unauthorized rename"}}}
+        assert (await client.patch(path, headers=guest, json=update)).status_code in (403, 404)
+        assert (await client.delete(path, headers=guest)).status_code in (403, 404)
     assert (await client.delete(f"/v1/connections/{connection_id}", headers=guest)).status_code == 403
     assert (await client.post(f"/v1/connections/{connection_id}/sync", headers=guest)).status_code == 403
     assert (await _invite(client, guest, "cams", camera_id, "third@example.org")).status_code == 403
@@ -113,16 +150,24 @@ async def test_connection_acceptance_replaces_only_covered_invites_and_stays_rea
         assert cam.id == camera_id
         return b"snapshot"
 
-    async def playlist(db, cam):
+    async def playlist(db, cam, *time_range):
         assert cam.id == camera_id
         return "#EXTM3U\n#EXTINF:2,\nsegment.ts\n", "https://cam.ufanet.ru/live/index.m3u8", "cam.ufanet.ru"
 
     monkeypatch.setattr(ufanet_media, "screenshot", screenshot)
     monkeypatch.setattr(ufanet_media, "playlist", playlist)
+    monkeypatch.setattr(ufanet_media, "check_camera", AsyncMock())
+    monkeypatch.setattr(ufanet_media, "fetch", AsyncMock(return_value=(b"archive", "video/mp2t")))
     monkeypatch.setattr(settings, "HLS_ENABLED", True)
     assert (await client.get(f"/v1/cams/{camera_id}/snapshot", headers=guest)).content == b"snapshot"
     assert (await client.get(f"/v1/cams/{camera_id}/hls/playlist.m3u8", headers=guest)).status_code == 200
-    assert (await client.get(f"/v1/cams/{camera_id}/hls/archive/playlist.m3u8?start=1&duration=10", headers=guest)).status_code == 404
+    archive_base = f"/v1/cams/{camera_id}/hls/archive/"
+    archive = await client.get(f"{archive_base}playlist.m3u8?start=1&duration=10", headers=guest)
+    assert archive.status_code == 200, archive.text
+    archive_segment = archive_base + next(line for line in archive.text.splitlines() if line.startswith("resource/"))
+    segment = await client.get(archive_segment, headers=guest)
+    assert segment.content == b"archive"
+    assert "no-store" in segment.headers["Cache-Control"]
 
     async with sessionmaker_() as db:
         await _add_resource(db, connection_id, "camera", "New Camera")
@@ -131,8 +176,12 @@ async def test_connection_acceptance_replaces_only_covered_invites_and_stays_rea
         await db.commit()
     assert (await client.get(f"/v1/cams/bulk/{camera_id},{new_cam}", headers=guest)).status_code == 200
     assert (await client.delete(f"/v1/invitations/{invite_id}", headers=guest)).status_code == 200
-    for path in (f"/v1/connections/{connection_id}", f"/v1/cams/{camera_id}", f"/v1/cams/{new_cam}"):
+    for path in (f"/v1/connections/{connection_id}", f"/v1/cams/{camera_id}", f"/v1/cams/{new_cam}",
+                 archive_segment, ptz_url):
         assert (await client.get(path, headers=guest)).status_code == 404
+    assert (await client.post(open_url, headers=guest)).status_code == 404
+    assert (await client.get(f"{motion_url}/events", headers=guest)).status_code == 403
+    open_door.assert_awaited_once()
 
 
 async def test_connection_invitation_survives_email_change_but_revokes_on_rebinding(
@@ -209,7 +258,13 @@ async def test_inherited_switch_state_and_live_stream_revocation(client, account
 
     state_url = f"/v1/switches/{switch_id}/state"
     assert (await client.get(state_url, headers=guest)).json()["data"]["state"]["state"] == 1
-    assert (await client.post(state_url, headers=guest, json={"data": {"state": {"state": 0}}})).status_code == 404
+    set_state = AsyncMock()
+    monkeypatch.setattr("app.services.switch_client.set_state", set_state)
+    state_update = {"data": {"state": {"state": 0}}}
+    response = await client.post(state_url, headers=guest, json=state_update)
+    assert response.status_code == 200, response.text
+    assert (await client.get(state_url, headers=guest)).json()["data"]["state"]["state"] == 0
+    set_state.assert_awaited_once()
 
     monkeypatch.setattr(_common, "_VIEWER_RECHECK_SECONDS", 0.1)
     viewer = TokenPayload(kind="access", uid=guest_id, sid=0, role="user", iat=0, exp=0)
@@ -225,6 +280,9 @@ async def test_inherited_switch_state_and_live_stream_revocation(client, account
         assert (await db.scalars(select(Invitation.device_id).where(
             Invitation.device_type == "connections",
         ))).all() == [switch_connection_id]
+    assert (await client.delete(f"/v1/invitations/{ids[switch_connection_id]}", headers=owner)).status_code == 200
+    assert (await client.post(state_url, headers=guest, json=state_update)).status_code == 404
+    set_state.assert_awaited_once()
 
 
 async def test_webrtc_releases_guest_session_when_revoked_during_signaling(client, app, accounts, home, monkeypatch):
